@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer annual cycle arc (270 degrees, open toward top-right growth direction) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28 A26,26 0 1,0 80,54"
+        android:strokeWidth="6.5"
+        android:strokeColor="#C8F76B"
+        android:strokeLineCap="round" />
+    <!-- Inner quarter rhythm arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M41.27,41.27 A18,18 0 0,0 54,72"
+        android:strokeWidth="4.5"
+        android:strokeColor="#9AD642"
+        android:strokeLineCap="round" />
+    <!-- Personal growth beacon dot at the open cycle apex -->
+    <path
+        android:fillColor="#C8F76B"
+        android:pathData="M72.5,35.5m-5.5,0a5.5,5.5 0,1 1,11 0a5.5,5.5 0,1 1,-11 0" />
+    <!-- Center anchor dot -->
+    <path
+        android:fillColor="#F4F5EF"
+        android:pathData="M54,54m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+</vector>

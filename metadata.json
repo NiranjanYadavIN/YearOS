@@ -1,0 +1,6 @@
+{
+  "name": "YearOS",
+  "description": "Design Your Life. Own Your Year. An offline-first personal operating system for goals, habits, daily planning, deep focus, and reflection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

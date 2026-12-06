@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">YearOS</string>
+    <string name="app_tagline">Design Your Life. Own Your Year.</string>
+    <string name="notification_channel_daily_name">Daily Rhythm</string>
+    <string name="notification_channel_daily_desc">Calm morning briefs, habit windows, and evening reflections</string>
+    <string name="notification_channel_focus_name">Deep Focus Timer</string>
+    <string name="notification_channel_focus_desc">Session completion and active timer notifications</string>
+</resources>
