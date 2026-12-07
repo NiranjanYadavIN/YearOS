@@ -55,6 +55,8 @@ import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
+import com.yearos.android.worker.YearOsNotificationHelper
 
 @Composable
 fun NotificationPreferencesScreen(
@@ -69,9 +71,11 @@ fun NotificationPreferencesScreen(
         eveningReflectionTime: String,
         silenceDuringFocus: Boolean,
     ) -> Unit,
+    onSendTestNotification: (() -> Unit)? = null,
 ) {
     val ext = LocalYearOsColors.current
     val context = LocalContext.current
+    val haptics = rememberYearOsHaptics()
     val prefs = state.preferences
 
     var hasUserEdited by rememberSaveable { mutableStateOf(false) }
@@ -287,10 +291,14 @@ fun NotificationPreferencesScreen(
                     val normalizedMorning = CalendarEngine.normalizeTimeInput(morningTime)
                     val normalizedEvening = CalendarEngine.normalizeTimeInput(eveningTime)
                     when {
-                        morningEnabled && normalizedMorning == null ->
+                        morningEnabled && normalizedMorning == null -> {
+                            haptics.reject()
                             errorMsg = "Enter Morning time as HH:mm (for example 07:30)."
-                        eveningEnabled && normalizedEvening == null ->
+                        }
+                        eveningEnabled && normalizedEvening == null -> {
+                            haptics.reject()
                             errorMsg = "Enter Evening time as HH:mm (for example 21:00)."
+                        }
                         else -> {
                             hasUserEdited = false
                             val safeMorning = normalizedMorning ?: prefs.morningBriefTime
@@ -312,6 +320,26 @@ fun NotificationPreferencesScreen(
                     .fillMaxWidth()
                     .testTag("notif_save_button"),
             )
+
+            OutlinedButton(
+                onClick = {
+                    haptics.confirm()
+                    if (onSendTestNotification != null) {
+                        onSendTestNotification()
+                    } else if (!YearOsNotificationHelper.sendTestNotification(context) &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    ) {
+                        permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                },
+                shape = RoundedCornerShape(YearOsRadius.Full),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("notif_test_button"),
+            ) {
+                Text("Test notification sound & vibration", style = MaterialTheme.typography.labelLarge)
+            }
         }
     }
 
@@ -350,6 +378,7 @@ private fun NotificationToggleRow(
     onCheckedChange: (Boolean) -> Unit,
     tag: String,
 ) {
+    val haptics = rememberYearOsHaptics()
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -369,7 +398,10 @@ private fun NotificationToggleRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = { next ->
+                haptics.toggle(next)
+                onCheckedChange(next)
+            },
             modifier = Modifier.testTag(tag),
         )
     }

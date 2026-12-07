@@ -83,7 +83,14 @@ class YearOsRepository(
     suspend fun updateGoal(goal: GoalEntity) = dao.updateGoal(goal)
     suspend fun archiveGoal(goal: GoalEntity) = dao.updateGoal(goal.copy(isArchived = true))
     suspend fun unarchiveGoal(goal: GoalEntity) = dao.updateGoal(goal.copy(isArchived = false))
-    suspend fun deleteGoal(goalId: Long) = dao.deleteGoal(goalId)
+    suspend fun deleteGoal(goalId: Long) {
+        db.withTransaction {
+            dao.clearGoalLinkFromHabits(goalId)
+            dao.clearGoalLinkFromTasks(goalId)
+            dao.clearGoalLinkFromVisionItems(goalId)
+            dao.deleteGoal(goalId)
+        }
+    }
 
     suspend fun saveMilestone(milestone: MilestoneEntity): Long {
         val id = dao.insertMilestone(milestone)

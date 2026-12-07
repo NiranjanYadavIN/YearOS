@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -25,6 +27,7 @@ import com.yearos.android.YearOsApplication
 import com.yearos.android.data.local.YearOsDatabase
 import com.yearos.android.data.preferences.UserPreferencesRepository
 import com.yearos.android.data.repository.YearOsRepository
+import com.yearos.android.domain.AnalyticsEngine
 import com.yearos.android.domain.CalendarEngine
 import kotlinx.coroutines.flow.first
 import java.util.Calendar
@@ -32,18 +35,43 @@ import java.util.GregorianCalendar
 import java.util.concurrent.TimeUnit
 
 object YearOsNotificationHelper {
-    const val CHANNEL_DAILY_RHYTHM = "yearos_daily_rhythm"
-    const val CHANNEL_DEEP_FOCUS = "yearos_deep_focus"
+    const val CHANNEL_DAILY_RHYTHM = "yearos_daily_rhythm_v2"
+    const val CHANNEL_DEEP_FOCUS = "yearos_deep_focus_v2"
+    private const val LEGACY_CHANNEL_DAILY = "yearos_daily_rhythm"
+    private const val LEGACY_CHANNEL_FOCUS = "yearos_deep_focus"
+
+    const val EXTRA_DESTINATION = "yearos_notif_destination"
+    const val DEST_TODAY = "today"
+    const val DEST_HABITS = "habits"
+    const val DEST_JOURNAL = "journal"
+    const val DEST_FOCUS = "focus"
+
+    private val DAILY_VIBRATION_PATTERN = longArrayOf(0L, 160L, 90L, 160L)
+    private val FOCUS_VIBRATION_PATTERN = longArrayOf(0L, 240L, 110L, 240L, 110L, 320L)
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // Remove older pre-vibration channels so updated sound + vibration channels take effect cleanly
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_DAILY) }
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_FOCUS) }
+
+            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
             val daily = NotificationChannel(
                 CHANNEL_DAILY_RHYTHM,
                 context.getString(R.string.notification_channel_daily_name),
                 NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
                 description = context.getString(R.string.notification_channel_daily_desc)
+                setSound(soundUri, audioAttributes)
+                enableVibration(true)
+                vibrationPattern = DAILY_VIBRATION_PATTERN
+                enableLights(true)
             }
             val focus = NotificationChannel(
                 CHANNEL_DEEP_FOCUS,
@@ -51,6 +79,10 @@ object YearOsNotificationHelper {
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = context.getString(R.string.notification_channel_focus_desc)
+                setSound(soundUri, audioAttributes)
+                enableVibration(true)
+                vibrationPattern = FOCUS_VIBRATION_PATTERN
+                enableLights(true)
             }
             nm.createNotificationChannel(daily)
             nm.createNotificationChannel(focus)
@@ -74,11 +106,16 @@ object YearOsNotificationHelper {
         notificationId: Int,
         title: String,
         body: String,
+        destination: String = DEST_TODAY,
+        actionLabel: String? = null,
+        isHighPriority: Boolean = (channelId == CHANNEL_DEEP_FOCUS),
     ) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)
+
         val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_DESTINATION, destination)
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
@@ -86,15 +123,53 @@ object YearOsNotificationHelper {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(context, channelId)
+
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val pattern = if (isHighPriority) FOCUS_VIBRATION_PATTERN else DAILY_VIBRATION_PATTERN
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
-            .build()
-        NotificationManagerCompat.from(context).notify(notificationId, notification)
+            .setSound(soundUri)
+            .setVibrate(pattern)
+            .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE)
+            .setPriority(if (isHighPriority) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(if (isHighPriority) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+
+        if (!actionLabel.isNullOrBlank()) {
+            val actionIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_DESTINATION, destination)
+            }
+            val actionPendingIntent = PendingIntent.getActivity(
+                context,
+                notificationId + 10_000,
+                actionIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, actionLabel, actionPendingIntent)
+        }
+
+        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+    }
+
+    fun sendTestNotification(context: Context): Boolean {
+        if (!canPostNotifications(context)) return false
+        showNotification(
+            context = context,
+            channelId = CHANNEL_DEEP_FOCUS,
+            notificationId = 2999,
+            title = "YearOS notifications ready",
+            body = "Sound and vibration are active for your daily rhythm and Deep Focus sessions.",
+            destination = DEST_TODAY,
+            actionLabel = "Open Today",
+            isHighPriority = true,
+        )
+        return true
     }
 }
 
@@ -120,28 +195,58 @@ class DailyReminderWorker(
             if (kind == KIND_HABIT) return Result.success()
         }
 
+        val dao = (applicationContext as? YearOsApplication)?.database?.dao()
+            ?: YearOsDatabase.getInstance(applicationContext).dao()
+        val firstName = prefs.userName.trim().split(" ").firstOrNull().orEmpty()
+        val namePrefix = if (firstName.isNotBlank()) "$firstName, " else ""
+
         when (kind) {
             KIND_MORNING -> if (prefs.morningBriefEnabled) {
+                val scheduledTasks = dao.getAllTasksOnce().filter {
+                    CalendarEngine.isTaskScheduledForDate(it, today)
+                }
+                val topCount = scheduledTasks.count { it.isTopPriority }.let { if (it > 0) it else scheduledTasks.size.coerceAtMost(3) }
+                val dayLabel = "Day ${CalendarEngine.dayOfYear(today)} of ${CalendarEngine.daysInYear(CalendarEngine.currentYear())}"
+                val body = if (topCount > 0) {
+                    "${namePrefix}$dayLabel. You have $topCount priority block${if (topCount == 1) "" else "s"} lined up for today."
+                } else {
+                    "${namePrefix}$dayLabel. Pick up to three calm priorities to own today."
+                }
                 YearOsNotificationHelper.showNotification(
                     context = applicationContext,
                     channelId = YearOsNotificationHelper.CHANNEL_DAILY_RHYTHM,
                     notificationId = 1001,
                     title = "Morning brief · YearOS",
-                    body = "Day ${CalendarEngine.dayOfYear(today)} of ${CalendarEngine.daysInYear(CalendarEngine.currentYear())}. Pick up to three calm priorities for today.",
+                    body = body,
+                    destination = YearOsNotificationHelper.DEST_TODAY,
+                    actionLabel = "Open Today",
                 )
             }
             KIND_EVENING -> if (prefs.eveningReflectionEnabled) {
+                val completedHabits = dao.getAllHabitLogsOnce().count { it.dateIso == today && it.completed }
+                val focusMins = dao.getAllFocusSessionsOnce()
+                    .filter { it.dateIso == today && AnalyticsEngine.isDeepFocusSession(it) }
+                    .sumOf { it.durationMinutes }
+                val summaryBits = buildList {
+                    if (completedHabits > 0) add("$completedHabits habit${if (completedHabits == 1) "" else "s"}")
+                    if (focusMins > 0) add("${focusMins}m focus")
+                }
+                val body = if (summaryBits.isNotEmpty()) {
+                    "${namePrefix}today you logged ${summaryBits.joinToString(" and ")}. Take two quiet minutes to reflect."
+                } else {
+                    "${namePrefix}take two quiet minutes to close out today and log your mood."
+                }
                 YearOsNotificationHelper.showNotification(
                     context = applicationContext,
                     channelId = YearOsNotificationHelper.CHANNEL_DAILY_RHYTHM,
                     notificationId = 1002,
                     title = "Evening reflection · YearOS",
-                    body = "Take two quiet minutes to close out today and log your mood.",
+                    body = body,
+                    destination = YearOsNotificationHelper.DEST_JOURNAL,
+                    actionLabel = "Reflect now",
                 )
             }
             KIND_HABIT -> if (prefs.habitRemindersEnabled) {
-                val dao = (applicationContext as? YearOsApplication)?.database?.dao()
-                    ?: YearOsDatabase.getInstance(applicationContext).dao()
                 val targetTime = inputData.getString(KEY_TARGET_TIME).orEmpty()
                 val activeHabits = dao.getAllHabitsOnce().filter { it.isActive }
                 val completedTodayIds = dao.getAllHabitLogsOnce()
@@ -166,9 +271,9 @@ class DailyReminderWorker(
                     return Result.success()
                 }
                 val body = if (relevantPending.size == 1) {
-                    "Time for \"${relevantPending.first().title}\"."
+                    "${namePrefix}time for \"${relevantPending.first().title}\"."
                 } else {
-                    "${relevantPending.size} habits remaining · Start with \"${relevantPending.first().title}\"."
+                    "${namePrefix}${relevantPending.size} habits remaining · Start with \"${relevantPending.first().title}\"."
                 }
                 val notifId = if (targetTime.isBlank()) 1003 else 1003 + (targetTime.hashCode() and 0xFF)
                 YearOsNotificationHelper.showNotification(
@@ -177,6 +282,8 @@ class DailyReminderWorker(
                     notificationId = notifId,
                     title = "Habit rhythm · YearOS",
                     body = body,
+                    destination = YearOsNotificationHelper.DEST_HABITS,
+                    actionLabel = "Check in",
                 )
             }
         }
@@ -233,6 +340,9 @@ class FocusTimerWorker(
             } else {
                 "$minutes min completed on \"$taskTitle\". Step away and take a breath."
             },
+            destination = YearOsNotificationHelper.DEST_FOCUS,
+            actionLabel = if (isBreak) "Start focus" else "Open Focus",
+            isHighPriority = true,
         )
         return Result.success()
     }

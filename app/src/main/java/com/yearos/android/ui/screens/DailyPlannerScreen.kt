@@ -27,12 +27,11 @@ import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,12 +44,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.yearos.android.data.local.DailyTaskEntity
 import com.yearos.android.domain.AnalyticsEngine
 import com.yearos.android.domain.CalendarEngine
+import com.yearos.android.ui.components.YearOsAnimatedCheckCircle
 import com.yearos.android.ui.components.YearOsCard
 import com.yearos.android.ui.components.YearOsContextualHeader
 import com.yearos.android.ui.components.YearOsEmptyState
@@ -60,6 +61,7 @@ import com.yearos.android.ui.theme.MonoLabelTextStyle
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 
 @Composable
 fun DailyPlannerScreen(
@@ -72,6 +74,7 @@ fun DailyPlannerScreen(
     onToggleRestDay: (String) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
+    val haptics = rememberYearOsHaptics()
     var selectedDateIso by rememberSaveable { mutableStateOf(state.todayIso) }
 
     val taskLogsByPair = remember(state.taskLogs) {
@@ -154,7 +157,10 @@ fun DailyPlannerScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
-                        onClick = { selectedDateIso = CalendarEngine.addDays(selectedDateIso, -1) },
+                        onClick = {
+                            haptics.tick()
+                            selectedDateIso = CalendarEngine.addDays(selectedDateIso, -1)
+                        },
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("planner_prev_day"),
@@ -165,7 +171,10 @@ fun DailyPlannerScreen(
                         )
                     }
                     TextButton(
-                        onClick = { selectedDateIso = state.todayIso },
+                        onClick = {
+                            haptics.tick()
+                            selectedDateIso = state.todayIso
+                        },
                         modifier = Modifier.testTag("planner_today_chip"),
                     ) {
                         Text(
@@ -174,7 +183,10 @@ fun DailyPlannerScreen(
                         )
                     }
                     IconButton(
-                        onClick = { selectedDateIso = CalendarEngine.addDays(selectedDateIso, 1) },
+                        onClick = {
+                            haptics.tick()
+                            selectedDateIso = CalendarEngine.addDays(selectedDateIso, 1)
+                        },
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("planner_next_day"),
@@ -187,7 +199,10 @@ fun DailyPlannerScreen(
                 }
 
                 TextButton(
-                    onClick = { onToggleRestDay(selectedDateIso) },
+                    onClick = {
+                        haptics.toggle(dayNote?.isRestDay != true)
+                        onToggleRestDay(selectedDateIso)
+                    },
                     modifier = Modifier.testTag("planner_rest_day_toggle"),
                 ) {
                     Text(
@@ -216,14 +231,21 @@ fun DailyPlannerScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onToggleTask(task, selectedDateIso) }
+                                .clickable {
+                                    if (isDoneOnDate) haptics.toggle(false) else haptics.confirm()
+                                    onToggleTask(task, selectedDateIso)
+                                }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
                         ) {
-                            Checkbox(
+                            YearOsAnimatedCheckCircle(
                                 checked = isDoneOnDate,
-                                onCheckedChange = { onToggleTask(task, selectedDateIso) },
+                                onCheckedChange = { checked ->
+                                    if (checked) haptics.confirm() else haptics.toggle(false)
+                                    onToggleTask(task, selectedDateIso)
+                                },
+                                contentDescription = if (isDoneOnDate) "Mark ${task.title} incomplete" else "Mark ${task.title} complete",
                             )
                             Text(
                                 text = task.title,
@@ -274,10 +296,14 @@ fun DailyPlannerScreen(
                             Surface(
                                 shape = RoundedCornerShape(YearOsRadius.Xl),
                                 color = containerColor,
-                                border = if (isCurrentHour) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                shadowElevation = if (ext.isDark || isCurrentHour) 0.dp else 2.dp,
+                                border = if (isCurrentHour) null else BorderStroke(1.dp, ext.subtleCardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onOpenTaskEditor(task.id, null) }
+                                    .clickable {
+                                        haptics.tick()
+                                        onOpenTaskEditor(task.id, null)
+                                    }
                                     .testTag("planner_task_card_${task.id}"),
                             ) {
                                 Row(
@@ -288,9 +314,13 @@ fun DailyPlannerScreen(
                                     horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
                                 ) {
                                     val isDoneOnDate = AnalyticsEngine.isTaskCompletedOnDate(task, selectedDateIso, taskLogsByPair)
-                                    Checkbox(
+                                    YearOsAnimatedCheckCircle(
                                         checked = isDoneOnDate,
-                                        onCheckedChange = { onToggleTask(task, selectedDateIso) },
+                                        onCheckedChange = { checked ->
+                                            if (checked) haptics.confirm() else haptics.toggle(false)
+                                            onToggleTask(task, selectedDateIso)
+                                        },
+                                        contentDescription = if (isDoneOnDate) "Mark ${task.title} incomplete" else "Mark ${task.title} complete",
                                         modifier = Modifier.testTag("planner_task_checkbox_${task.id}"),
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
@@ -341,6 +371,7 @@ fun DailyPlannerScreen(
                     )
                     TextButton(
                         onClick = {
+                            haptics.confirm()
                             onSaveQuickNote(selectedDateIso, quickNoteDraft)
                             isQuickNoteDirty = false
                         },
@@ -349,8 +380,7 @@ fun DailyPlannerScreen(
                         Text("Save note")
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+                Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
                 OutlinedTextField(
                     value = quickNoteDraft,
                     onValueChange = {
@@ -359,7 +389,13 @@ fun DailyPlannerScreen(
                     },
                     placeholder = { Text("Notes for ${CalendarEngine.formatShortMonthDay(selectedDateIso)}...") },
                     minLines = 3,
-                    shape = RoundedCornerShape(YearOsRadius.Md),
+                    shape = RoundedCornerShape(YearOsRadius.Lg),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("planner_quick_note_input"),

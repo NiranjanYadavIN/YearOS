@@ -32,6 +32,15 @@ interface YearOsDao {
     @Query("DELETE FROM goals WHERE id = :goalId")
     suspend fun deleteGoal(goalId: Long)
 
+    @Query("UPDATE habits SET linkedGoalId = NULL WHERE linkedGoalId = :goalId")
+    suspend fun clearGoalLinkFromHabits(goalId: Long)
+
+    @Query("UPDATE daily_tasks SET linkedGoalId = NULL WHERE linkedGoalId = :goalId")
+    suspend fun clearGoalLinkFromTasks(goalId: Long)
+
+    @Query("UPDATE vision_items SET linkedGoalId = NULL WHERE linkedGoalId = :goalId")
+    suspend fun clearGoalLinkFromVisionItems(goalId: Long)
+
     // Milestones
     @Query("SELECT * FROM milestones ORDER BY sortOrder ASC, dueDateIso ASC, id ASC")
     fun observeAllMilestones(): Flow<List<MilestoneEntity>>

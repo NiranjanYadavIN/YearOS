@@ -47,6 +47,7 @@ import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.MonoLargeTextStyle
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -272,6 +273,7 @@ private fun BalanceSliderRow(
     value: Int,
     onChange: (Int) -> Unit,
 ) {
+    val haptics = rememberYearOsHaptics()
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -291,7 +293,13 @@ private fun BalanceSliderRow(
         }
         Slider(
             value = value.toFloat(),
-            onValueChange = { onChange(it.roundToInt().coerceIn(1, 10)) },
+            onValueChange = { raw ->
+                val stepped = raw.roundToInt().coerceIn(1, 10)
+                if (stepped != value) {
+                    haptics.tick()
+                }
+                onChange(stepped)
+            },
             valueRange = 1f..10f,
             steps = 8,
             modifier = Modifier.testTag("balance_slider_${label.lowercase().replace(" ", "_")}"),

@@ -10,6 +10,8 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,6 +66,7 @@ import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
 import com.yearos.android.ui.viewmodel.YearOsViewModel
+import com.yearos.android.worker.YearOsNotificationHelper
 import kotlinx.serialization.Serializable
 
 @Serializable object OnboardingRoute
@@ -92,6 +95,8 @@ import kotlinx.serialization.Serializable
 fun YearOsAppShell(
     state: YearOsMainState,
     viewModel: YearOsViewModel,
+    notificationDestination: String? = null,
+    onConsumeNotificationDestination: () -> Unit = {},
 ) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -102,7 +107,12 @@ fun YearOsAppShell(
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { /* Reminders proceed only if granted; user can toggle anytime in Settings */ }
+    ) { granted ->
+        if (granted) {
+            viewModel.syncRemindersNow()
+            viewModel.showBanner("Notifications & reminders enabled")
+        }
+    }
 
     val requestNotificationPermissionIfNeeded = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -120,6 +130,27 @@ fun YearOsAppShell(
             viewModel.markNotificationPromptShown()
             requestNotificationPermissionIfNeeded()
         }
+    }
+
+    LaunchedEffect(notificationDestination) {
+        val dest = notificationDestination ?: return@LaunchedEffect
+        when (dest) {
+            YearOsNotificationHelper.DEST_HABITS -> navController.navigate(HabitTrackerRoute) {
+                launchSingleTop = true
+            }
+            YearOsNotificationHelper.DEST_JOURNAL -> navController.navigate(JournalRoute) {
+                launchSingleTop = true
+            }
+            YearOsNotificationHelper.DEST_FOCUS -> navController.navigate(DeepFocusRoute) {
+                launchSingleTop = true
+            }
+            YearOsNotificationHelper.DEST_TODAY -> navController.navigate(TodayRoute) {
+                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+        onConsumeNotificationDestination()
     }
 
     LaunchedEffect(currentDest) {
@@ -140,14 +171,50 @@ fun YearOsAppShell(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        val isTopLevelRoute: (NavBackStackEntry) -> Boolean = { entry ->
+            val dest = entry.destination
+            dest.hasRoute<TodayRoute>() ||
+                dest.hasRoute<GoalsRoute>() ||
+                dest.hasRoute<YearRoute>() ||
+                dest.hasRoute<InsightsRoute>() ||
+                dest.hasRoute<YouRoute>() ||
+                dest.hasRoute<OnboardingRoute>()
+        }
+
         NavHost(
             navController = navController,
             startDestination = startDest,
             enterTransition = {
-                if (reducedMotion) EnterTransition.None else fadeIn(animationSpec = tween(180))
+                when {
+                    reducedMotion -> EnterTransition.None
+                    isTopLevelRoute(initialState) && isTopLevelRoute(targetState) -> fadeIn(tween(160))
+                    else -> slideInHorizontally(
+                        initialOffsetX = { fullWidth -> fullWidth / 6 },
+                        animationSpec = tween(220),
+                    ) + fadeIn(tween(180))
+                }
             },
             exitTransition = {
-                if (reducedMotion) ExitTransition.None else fadeOut(animationSpec = tween(140))
+                when {
+                    reducedMotion -> ExitTransition.None
+                    else -> fadeOut(tween(150))
+                }
+            },
+            popEnterTransition = {
+                when {
+                    reducedMotion -> EnterTransition.None
+                    else -> fadeIn(tween(180))
+                }
+            },
+            popExitTransition = {
+                when {
+                    reducedMotion -> ExitTransition.None
+                    isTopLevelRoute(initialState) && isTopLevelRoute(targetState) -> fadeOut(tween(140))
+                    else -> slideOutHorizontally(
+                        targetOffsetX = { fullWidth -> fullWidth / 5 },
+                        animationSpec = tween(200),
+                    ) + fadeOut(tween(150))
+                }
             },
         ) {
             composable<OnboardingRoute> {
@@ -271,6 +338,9 @@ fun YearOsAppShell(
                     },
                     onUnarchiveGoal = { goal ->
                         viewModel.unarchiveGoal(goal)
+                    },
+                    onDeleteGoal = { goal ->
+                        viewModel.deleteGoal(goal) { navController.safePopBackStack(entry) }
                     },
                     onAddMilestone = { goalId, title, dueIso ->
                         viewModel.addMilestone(goalId, title, dueIso)
@@ -441,6 +511,13 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onSaveNotificationPrefs = { mEn, mTime, hEn, eEn, eTime, silence ->
                         viewModel.updateNotificationPrefs(mEn, mTime, hEn, eEn, eTime, silence)
+                    },
+                    onSendTestNotification = {
+                        if (YearOsNotificationHelper.sendTestNotification(context)) {
+                            viewModel.showBanner("Test notification sent")
+                        } else {
+                            requestNotificationPermissionIfNeeded()
+                        }
                     },
                 )
             }

@@ -74,6 +74,7 @@ import com.yearos.android.ui.theme.MonoLargeTextStyle
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -87,12 +88,14 @@ fun GoalDetailsScreen(
     onToggleGoalComplete: (GoalEntity) -> Unit,
     onArchiveGoal: (GoalEntity) -> Unit,
     onUnarchiveGoal: (GoalEntity) -> Unit = {},
+    onDeleteGoal: (GoalEntity) -> Unit = {},
     onAddMilestone: (goalId: Long, title: String, dueDateIso: String) -> Unit,
     onToggleMilestone: (MilestoneEntity) -> Unit,
     onDeleteMilestone: (MilestoneEntity) -> Unit,
     onOpenHabitEditor: (Long?) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
+    val haptics = rememberYearOsHaptics()
     val goal = remember(state.allGoals, goalId) { state.allGoals.firstOrNull { it.id == goalId } }
     val milestones = remember(state.milestones, goalId) {
         state.milestones.filter { it.goalId == goalId }.sortedBy { it.sortOrder }
@@ -114,6 +117,7 @@ fun GoalDetailsScreen(
     var showAddMilestoneDialog by rememberSaveable { mutableStateOf(false) }
     var showGoalDatePicker by remember { mutableStateOf(false) }
     var showArchiveConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(goal?.id, goal?.whyNote, goal?.title, goal?.category, goal?.dueDateIso) {
@@ -153,7 +157,10 @@ fun GoalDetailsScreen(
                 {
                     if (goal.isArchived) {
                         IconButton(
-                            onClick = { onUnarchiveGoal(goal) },
+                            onClick = {
+                                haptics.tick()
+                                onUnarchiveGoal(goal)
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("goal_unarchive_button"),
@@ -166,7 +173,10 @@ fun GoalDetailsScreen(
                         }
                     } else {
                         IconButton(
-                            onClick = { showArchiveConfirm = true },
+                            onClick = {
+                                haptics.tick()
+                                showArchiveConfirm = true
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("goal_archive_button"),
@@ -177,6 +187,21 @@ fun GoalDetailsScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                    }
+                    IconButton(
+                        onClick = {
+                            haptics.tick()
+                            showDeleteConfirm = true
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("goal_delete_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete goal",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
                     }
                 }
             } else null,
@@ -308,7 +333,10 @@ fun GoalDetailsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     TextButton(
-                        onClick = { onToggleGoalComplete(goal) },
+                        onClick = {
+                            if (!goal.isCompleted) haptics.celebrate() else haptics.toggle(false)
+                            onToggleGoalComplete(goal)
+                        },
                         modifier = Modifier.testTag("goal_toggle_complete_button"),
                     ) {
                         Text(if (goal.isCompleted) "Reopen goal" else "Mark completed")
@@ -360,7 +388,10 @@ fun GoalDetailsScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { onToggleMilestone(milestone) }
+                                        .clickable {
+                                            if (milestone.isCompleted) haptics.toggle(false) else haptics.confirm()
+                                            onToggleMilestone(milestone)
+                                        }
                                         .padding(vertical = YearOsSpacing.Sm)
                                         .testTag("milestone_row_${milestone.id}"),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -368,7 +399,10 @@ fun GoalDetailsScreen(
                                 ) {
                                     Checkbox(
                                         checked = milestone.isCompleted,
-                                        onCheckedChange = { onToggleMilestone(milestone) },
+                                        onCheckedChange = { checked ->
+                                            if (checked) haptics.confirm() else haptics.toggle(false)
+                                            onToggleMilestone(milestone)
+                                        },
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
@@ -391,7 +425,10 @@ fun GoalDetailsScreen(
                                         }
                                     }
                                     IconButton(
-                                        onClick = { onDeleteMilestone(milestone) },
+                                        onClick = {
+                                            haptics.reject()
+                                            onDeleteMilestone(milestone)
+                                        },
                                         modifier = Modifier.size(48.dp),
                                     ) {
                                         Icon(
@@ -639,6 +676,20 @@ fun GoalDetailsScreen(
                 onArchiveGoal(goal)
             },
             onDismiss = { showArchiveConfirm = false },
+        )
+    }
+
+    if (showDeleteConfirm && goal != null) {
+        YearOsConfirmationDialog(
+            title = "Delete goal?",
+            message = "Permanently delete \"${goal.title}\" and its milestones? Linked habits and tasks will stay active.",
+            confirmLabel = "Delete",
+            isDestructive = true,
+            onConfirm = {
+                showDeleteConfirm = false
+                onDeleteGoal(goal)
+            },
+            onDismiss = { showDeleteConfirm = false },
         )
     }
 }

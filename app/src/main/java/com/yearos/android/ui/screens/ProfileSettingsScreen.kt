@@ -1,8 +1,8 @@
 package com.yearos.android.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,14 +23,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.HourglassBottom
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.SelfImprovement
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -42,15 +49,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.yearos.android.ui.components.YearOsCard
 import com.yearos.android.ui.components.YearOsPillChip
 import com.yearos.android.ui.components.YearOsThemeToggleButton
+import com.yearos.android.ui.components.yearOsPressScale
 import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.ThemeMode
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -143,36 +155,61 @@ fun ProfileSettingsScreen(
             }
 
             // Personal Spaces
-            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs)) {
+            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm)) {
                 Text(
                     text = "PERSONAL SPACES",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Surface(
-                    shape = RoundedCornerShape(YearOsRadius.Xl),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = YearOsSpacing.Md)) {
-                        NavListRow("Personal Journal", onOpenJournal, "nav_personal_journal")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavListRow("${state.currentYear} Vision Board", onOpenVisionBoard, "nav_vision_board")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavListRow("Future Self Capsules", onOpenFutureSelf, "nav_future_self")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavListRow("90-Day Reset", onOpenNinetyDayReset, "nav_90_day_reset")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavListRow("Comeback Mode", onOpenComebackMode, "nav_comeback_mode")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavListRow("${state.currentYear} Year Wrapped", { onOpenYearWrapped(state.currentYear) }, "nav_year_wrapped")
-                    }
+                YearOsCard {
+                    NavListRow(
+                        title = "Personal Journal",
+                        icon = Icons.AutoMirrored.Rounded.MenuBook,
+                        onClick = onOpenJournal,
+                        tag = "nav_personal_journal",
+                    )
+                    HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                    NavListRow(
+                        title = "${state.currentYear} Vision Board",
+                        icon = Icons.Rounded.Collections,
+                        onClick = onOpenVisionBoard,
+                        tag = "nav_vision_board",
+                    )
+                    HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                    NavListRow(
+                        title = "Future Self Capsules",
+                        icon = Icons.Rounded.HourglassBottom,
+                        onClick = onOpenFutureSelf,
+                        tag = "nav_future_self",
+                    )
+                    HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                    NavListRow(
+                        title = "90-Day Reset",
+                        icon = Icons.Rounded.RestartAlt,
+                        onClick = onOpenNinetyDayReset,
+                        tag = "nav_90_day_reset",
+                    )
+                    HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                    NavListRow(
+                        title = "Comeback Mode",
+                        icon = Icons.Rounded.SelfImprovement,
+                        onClick = onOpenComebackMode,
+                        tag = "nav_comeback_mode",
+                    )
+                    HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                    NavListRow(
+                        title = "${state.currentYear} Year Wrapped",
+                        icon = Icons.Rounded.AutoAwesome,
+                        iconBg = MaterialTheme.colorScheme.primaryContainer,
+                        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        onClick = { onOpenYearWrapped(state.currentYear) },
+                        tag = "nav_year_wrapped",
+                    )
                 }
             }
 
             // Appearance Theme Selector (Light / Dark / System Default)
-            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs)) {
+            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm)) {
                 Text(
                     text = "APPEARANCE",
                     style = MaterialTheme.typography.labelMedium,
@@ -210,23 +247,26 @@ fun ProfileSettingsScreen(
             }
 
             // Settings
-            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs)) {
+            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm)) {
                 Text(
                     text = "SETTINGS",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Surface(
-                    shape = RoundedCornerShape(YearOsRadius.Xl),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = YearOsSpacing.Md)) {
-                        NavListRow("Notifications & Reminders", onOpenNotifications, "nav_notifications")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavListRow("Privacy, Backup & Export", onOpenPrivacyData, "nav_privacy_data")
-                    }
+                YearOsCard {
+                    NavListRow(
+                        title = "Notifications & Reminders",
+                        icon = Icons.Rounded.NotificationsActive,
+                        onClick = onOpenNotifications,
+                        tag = "nav_notifications",
+                    )
+                    HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                    NavListRow(
+                        title = "Privacy, Backup & Export",
+                        icon = Icons.Rounded.Shield,
+                        onClick = onOpenPrivacyData,
+                        tag = "nav_privacy_data",
+                    )
                 }
             }
         }
@@ -319,23 +359,56 @@ fun ProfileSettingsScreen(
 @Composable
 private fun NavListRow(
     title: String,
+    icon: ImageVector,
     onClick: () -> Unit,
     tag: String,
+    iconBg: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
 ) {
+    val haptics = rememberYearOsHaptics()
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
-            .clickable(onClick = onClick)
+            .yearOsPressScale(interactionSource, pressedScale = 0.985f)
+            .clip(RoundedCornerShape(YearOsRadius.Md))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(),
+                onClick = {
+                    haptics.tick()
+                    onClick()
+                },
+            )
             .testTag(tag),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Md),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(YearOsRadius.Default))
+                    .background(iconBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
         Icon(
             imageVector = Icons.Rounded.ChevronRight,
             contentDescription = null,

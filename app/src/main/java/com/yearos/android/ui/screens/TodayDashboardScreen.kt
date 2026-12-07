@@ -1,9 +1,15 @@
 package com.yearos.android.ui.screens
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -24,18 +31,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SelfImprovement
-import androidx.compose.material3.Checkbox
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,24 +59,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.yearos.android.data.local.DailyTaskEntity
 import com.yearos.android.data.local.HabitEntity
 import com.yearos.android.domain.AnalyticsEngine
 import com.yearos.android.domain.CalendarEngine
+import com.yearos.android.ui.components.YearOsAnimatedCheckCircle
 import com.yearos.android.ui.components.YearOsCard
 import com.yearos.android.ui.components.YearOsProgressBar
 import com.yearos.android.ui.components.YearOsThemeToggleButton
 import com.yearos.android.ui.components.YearOsTonalBanner
+import com.yearos.android.ui.components.yearOsPressScale
+import com.yearos.android.ui.theme.LocalReducedMotion
 import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.MonoLabelTextStyle
 import com.yearos.android.ui.theme.MonoLargeTextStyle
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 import kotlin.math.roundToInt
 
 @Composable
@@ -88,6 +105,7 @@ fun TodayDashboardScreen(
     onOpenJournal: () -> Unit = {},
 ) {
     val ext = LocalYearOsColors.current
+    val haptics = rememberYearOsHaptics()
     val todayIso = state.todayIso
     val year = state.currentYear
     val dayOfYear = CalendarEngine.dayOfYear(todayIso)
@@ -263,104 +281,150 @@ fun TodayDashboardScreen(
                 }
             }
 
-            // Year Progress Strip (Editorial Hairline)
-            Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Bottom,
-                ) {
-                    Text(
-                        text = "$year Year Progress",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = yearPctFormatted,
-                        style = MonoLargeTextStyle,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                YearOsProgressBar(progress = yearFraction)
+            // Year Progress Card (Clean Elevated Surface)
+            YearOsCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "$daysRemaining days remaining in $year",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "Open Year",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(YearOsRadius.Default))
-                            .clickable(onClick = onOpenYear)
-                            .padding(horizontal = 4.dp, vertical = 4.dp)
-                            .testTag("today_open_year_link"),
-                    )
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-
-            // Primary Focus Callout
-            Surface(
-                onClick = onOpenDeepFocus,
-                shape = RoundedCornerShape(YearOsRadius.Xl),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("today_deep_focus_card"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(YearOsSpacing.Md),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (state.focusTimer.isRunning) "Running · Deep Focus" else "Up next · Deep Focus",
+                            text = "$year Progress",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            text = nextFocusTask,
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "$timerTotalMinutes min ${state.focusTimer.modeLabel} · Tap to focus",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            text = "$daysRemaining days left",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (ext.isDark) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onPrimaryContainer,
-                            ),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Start Deep Focus",
-                            tint = if (ext.isDark) MaterialTheme.colorScheme.onPrimary
-                            else MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.size(24.dp),
+                        Text(
+                            text = yearPctFormatted,
+                            style = MonoLargeTextStyle,
+                            color = MaterialTheme.colorScheme.primary,
                         )
+                        Surface(
+                            onClick = {
+                                haptics.tick()
+                                onOpenYear()
+                            },
+                            shape = RoundedCornerShape(YearOsRadius.Full),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.testTag("today_open_year_link"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Open Year",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+                YearOsProgressBar(progress = yearFraction)
+            }
+
+            // Primary Focus Callout (Duolingo-inspired 3D tactile bed)
+            val reducedMotion = LocalReducedMotion.current
+            val focusInteraction = remember { MutableInteractionSource() }
+            val focusPressed by focusInteraction.collectIsPressedAsState()
+            val focusPressOffset by animateDpAsState(
+                targetValue = if (focusPressed && !reducedMotion) 3.dp else 0.dp,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessHigh,
+                ),
+                label = "focus_hero_press",
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 3.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .offset(y = 3.dp)
+                        .clip(RoundedCornerShape(YearOsRadius.Xl))
+                        .background(ext.accentButtonLip),
+                )
+                Surface(
+                    onClick = {
+                        haptics.confirm()
+                        onOpenDeepFocus()
+                    },
+                    interactionSource = focusInteraction,
+                    shape = RoundedCornerShape(YearOsRadius.Xl),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .offset { IntOffset(0, focusPressOffset.roundToPx()) }
+                        .testTag("today_deep_focus_card"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(YearOsSpacing.Md),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                        ) {
+                            Text(
+                                text = if (state.focusTimer.isRunning) "RUNNING · DEEP FOCUS" else "UP NEXT · DEEP FOCUS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+                            )
+                            Text(
+                                text = nextFocusTask,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "$timerTotalMinutes min ${state.focusTimer.modeLabel} · Tap to focus",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (ext.isDark) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Start Deep Focus",
+                                tint = if (ext.isDark) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -373,26 +437,45 @@ fun TodayDashboardScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Today's three priorities",
+                        text = "Today's priorities",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
+                        horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
                     ) {
-                        Text(
-                            text = "Timeline",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(YearOsRadius.Default))
-                                .clickable(onClick = onOpenDailyPlanner)
-                                .padding(4.dp)
-                                .testTag("today_timeline_link"),
-                        )
+                        Surface(
+                            onClick = {
+                                haptics.tick()
+                                onOpenDailyPlanner()
+                            },
+                            shape = RoundedCornerShape(YearOsRadius.Full),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.testTag("today_timeline_link"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Timeline",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
                         IconButton(
-                            onClick = { onOpenTaskEditor(null) },
+                            onClick = {
+                                haptics.tick()
+                                onOpenTaskEditor(null)
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("today_add_priority_button"),
@@ -421,65 +504,72 @@ fun TodayDashboardScreen(
                         )
                     }
                 } else {
-                    Surface(
-                        shape = RoundedCornerShape(YearOsRadius.Xl),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = YearOsSpacing.Md)) {
-                            topPriorities.forEachIndexed { idx, task ->
-                                if (idx > 0) {
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                }
-                                val isDoneToday = AnalyticsEngine.isTaskCompletedOnDate(task, todayIso, taskLogsByPair)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(56.dp)
-                                        .clickable { onToggleTask(task) }
-                                        .testTag("today_priority_row_${task.id}"),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
-                                ) {
-                                    Checkbox(
-                                        checked = isDoneToday,
-                                        onCheckedChange = { onToggleTask(task) },
-                                    )
+                    YearOsCard(modifier = Modifier.fillMaxWidth()) {
+                        topPriorities.forEachIndexed { idx, task ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    color = ext.subtleCardBorder,
+                                    modifier = Modifier.padding(start = 52.dp),
+                                )
+                            }
+                            val isDoneToday = AnalyticsEngine.isTaskCompletedOnDate(task, todayIso, taskLogsByPair)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(56.dp)
+                                    .clip(RoundedCornerShape(YearOsRadius.Md))
+                                    .clickable {
+                                        if (isDoneToday) haptics.toggle(false) else haptics.confirm()
+                                        onToggleTask(task)
+                                    }
+                                    .testTag("today_priority_row_${task.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                            ) {
+                                YearOsAnimatedCheckCircle(
+                                    checked = isDoneToday,
+                                    onCheckedChange = { checked ->
+                                        if (checked) haptics.confirm() else haptics.toggle(false)
+                                        onToggleTask(task)
+                                    },
+                                    contentDescription = if (isDoneToday) "Mark ${task.title} incomplete" else "Mark ${task.title} complete",
+                                )
+                                Text(
+                                    text = task.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        textDecoration = if (isDoneToday) TextDecoration.LineThrough else TextDecoration.None,
+                                    ),
+                                    color = if (isDoneToday) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (task.startTime.isNotBlank()) {
                                     Text(
-                                        text = task.title,
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            textDecoration = if (isDoneToday) TextDecoration.LineThrough else TextDecoration.None,
-                                        ),
-                                        color = if (isDoneToday) {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
+                                        text = task.startTime,
+                                        style = MonoLabelTextStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    if (task.startTime.isNotBlank()) {
-                                        Text(
-                                            text = task.startTime,
-                                            style = MonoLabelTextStyle,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { onOpenTaskEditor(task.id) },
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .testTag("today_priority_edit_${task.id}"),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Edit,
-                                            contentDescription = "Edit ${task.title}",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        haptics.tick()
+                                        onOpenTaskEditor(task.id)
+                                    },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("today_priority_edit_${task.id}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Edit,
+                                        contentDescription = "Edit ${task.title}",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
                             }
                         }
@@ -506,22 +596,38 @@ fun TodayDashboardScreen(
                         )
                         if (todayHabits.isNotEmpty()) {
                             Text(
-                                text = "$doneCount of ${todayHabits.size} done",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = "$doneCount/${todayHabits.size}",
+                                style = MonoLabelTextStyle,
+                                color = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
-                    Text(
-                        text = "All habits",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(YearOsRadius.Default))
-                            .clickable(onClick = onOpenHabits)
-                            .padding(4.dp)
-                            .testTag("today_all_habits_link"),
-                    )
+                    Surface(
+                        onClick = {
+                            haptics.tick()
+                            onOpenHabits()
+                        },
+                        shape = RoundedCornerShape(YearOsRadius.Full),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.testTag("today_all_habits_link"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "All habits",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
                 }
 
                 if (todayHabits.isEmpty()) {
@@ -551,7 +657,10 @@ fun TodayDashboardScreen(
                                     HabitQuickPill(
                                         habit = habit,
                                         done = done,
-                                        onClick = { onToggleHabit(habit.id) },
+                                        onClick = {
+                                            if (done) haptics.toggle(false) else haptics.confirm()
+                                            onToggleHabit(habit.id)
+                                        },
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -562,7 +671,10 @@ fun TodayDashboardScreen(
                         }
                         if (todayHabits.size > 6) {
                             Surface(
-                                onClick = onOpenHabits,
+                                onClick = {
+                                    haptics.tick()
+                                    onOpenHabits()
+                                },
                                 shape = RoundedCornerShape(YearOsRadius.Full),
                                 color = MaterialTheme.colorScheme.secondaryContainer,
                                 modifier = Modifier
@@ -595,12 +707,32 @@ fun TodayDashboardScreen(
                         else onOpenGoals()
                     },
                 ) {
-                    Text(
-                        text = "Next milestone",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.height(YearOsSpacing.Md))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Next milestone",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Flag,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
                     if (nextMilestone != null) {
                         val daysLeft = CalendarEngine.daysBetween(todayIso, nextMilestone.dueDateIso)
                         val countdown = when {
@@ -640,12 +772,32 @@ fun TodayDashboardScreen(
                     modifier = Modifier.weight(1f),
                     onClick = onOpenDeepFocus,
                 ) {
-                    Text(
-                        text = "Focus today",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.height(YearOsSpacing.Md))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Focus today",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Timer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
                     val hours = focusMinutesToday / 60
                     val mins = focusMinutesToday % 60
                     val formattedFocus = if (hours > 0) "${hours}h ${mins}m" else "${mins}m"
@@ -670,28 +822,45 @@ fun TodayDashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Daily reflection",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "Full journal",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(YearOsRadius.Default))
-                            .clickable(onClick = onOpenJournal)
-                            .padding(horizontal = 4.dp, vertical = 4.dp)
-                            .testTag("today_open_journal_link"),
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Daily reflection",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "One win for today?",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            haptics.tick()
+                            onOpenJournal()
+                        },
+                        shape = RoundedCornerShape(YearOsRadius.Full),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.testTag("today_open_journal_link"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Full journal",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
                 }
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
-                Text(
-                    text = "One win for today?",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
                 OutlinedTextField(
                     value = reflectionDraft,
@@ -701,17 +870,26 @@ fun TodayDashboardScreen(
                     },
                     placeholder = { Text("Write a single honest line...") },
                     singleLine = true,
-                    shape = RoundedCornerShape(YearOsRadius.Md),
+                    shape = RoundedCornerShape(YearOsRadius.Lg),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("today_reflection_input"),
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = YearOsSpacing.Xs),
                     horizontalArrangement = Arrangement.End,
                 ) {
                     TextButton(
                         onClick = {
+                            haptics.confirm()
                             onSaveReflection(reflectionDraft)
                             isReflectionDirty = false
                         },
@@ -742,43 +920,99 @@ private fun HabitQuickPill(
     modifier: Modifier = Modifier,
 ) {
     val ext = LocalYearOsColors.current
-    val bg = when {
+    val reducedMotion = LocalReducedMotion.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+
+    val targetBg = when {
         done && ext.isDark -> MaterialTheme.colorScheme.primaryContainer
-        done -> MaterialTheme.colorScheme.surfaceContainer
+        done -> MaterialTheme.colorScheme.secondaryContainer
         else -> MaterialTheme.colorScheme.surface
     }
-    val fg = when {
+    val targetFg = when {
         done && ext.isDark -> MaterialTheme.colorScheme.onPrimaryContainer
         done -> MaterialTheme.colorScheme.onSecondaryContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    val border = if (done) bg else MaterialTheme.colorScheme.outlineVariant
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = tween(if (reducedMotion) 0 else 180),
+        label = "habit_pill_bg",
+    )
+    val fg by animateColorAsState(
+        targetValue = targetFg,
+        animationSpec = tween(if (reducedMotion) 0 else 180),
+        label = "habit_pill_fg",
+    )
+    val lipColor = if (done) {
+        if (ext.isDark) ext.accentButtonLip else ext.surfaceButtonLip
+    } else {
+        ext.surfaceButtonLip
+    }
+    val pressOffset by animateDpAsState(
+        targetValue = if (isPressed && !reducedMotion) 2.dp else 0.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessHigh,
+        ),
+        label = "habit_pill_press",
+    )
+    val shape = RoundedCornerShape(YearOsRadius.Lg)
 
-    Row(
+    Box(
         modifier = modifier
-            .height(52.dp)
-            .clip(RoundedCornerShape(YearOsRadius.Lg))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(YearOsRadius.Lg))
-            .clickable(onClick = onClick)
-            .padding(horizontal = YearOsSpacing.Md)
-            .testTag("today_habit_pill_${habit.id}"),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(bottom = 2.dp)
+            .yearOsPressScale(interactionSource, pressedScale = 0.97f),
     ) {
-        Text(
-            text = habit.title,
-            style = MaterialTheme.typography.labelMedium,
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .offset(y = 2.dp)
+                .clip(shape)
+                .background(lipColor),
         )
-        Icon(
-            imageVector = if (done) Icons.Rounded.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-            contentDescription = if (done) "${habit.title} completed" else "${habit.title} pending",
-            tint = if (done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .offset { IntOffset(0, pressOffset.roundToPx()) }
+                .shadow(
+                    elevation = if (ext.isDark || done) 0.dp else 1.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = 0.05f),
+                    spotColor = Color.Black.copy(alpha = 0.05f),
+                )
+                .clip(shape)
+                .background(bg)
+                .border(
+                    width = 1.dp,
+                    color = if (done) Color.Transparent else ext.subtleCardBorder,
+                    shape = shape,
+                )
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = androidx.compose.material3.ripple(),
+                    onClick = onClick,
+                )
+                .padding(horizontal = YearOsSpacing.Md)
+                .testTag("today_habit_pill_${habit.id}"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = habit.title,
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = if (done) Icons.Rounded.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                contentDescription = if (done) "${habit.title} completed" else "${habit.title} pending",
+                tint = if (done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }

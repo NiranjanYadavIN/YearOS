@@ -64,6 +64,7 @@ import com.yearos.android.ui.theme.MonoLabelTextStyle
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 import java.util.Locale
 
 @Composable
@@ -78,6 +79,7 @@ fun DeepFocusScreen(
 ) {
     val ext = LocalYearOsColors.current
     val context = LocalContext.current
+    val haptics = rememberYearOsHaptics()
     val timer = state.focusTimer
     var taskDraft by remember { mutableStateOf(timer.activeTaskTitle) }
     var pendingPreset by remember { mutableStateOf<Pair<String, Int>?>(null) }
@@ -242,7 +244,10 @@ fun DeepFocusScreen(
                 horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Md),
             ) {
                 OutlinedButton(
-                    onClick = onResetTimer,
+                    onClick = {
+                        haptics.tick()
+                        onResetTimer()
+                    },
                     shape = RoundedCornerShape(YearOsRadius.Full),
                     modifier = Modifier
                         .weight(1f)
@@ -255,6 +260,7 @@ fun DeepFocusScreen(
                 }
                 Button(
                     onClick = {
+                        if (timer.isRunning) haptics.tick() else haptics.confirm()
                         if (!timer.isRunning &&
                             !hasPromptedNotificationPermission &&
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

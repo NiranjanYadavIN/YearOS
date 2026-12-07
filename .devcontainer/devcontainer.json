@@ -1,0 +1,33 @@
+{
+  "name": "YearOS Android Codespace",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "remoteUser": "vscode",
+  "containerEnv": {
+    "ANDROID_HOME": "/opt/android/sdk",
+    "ANDROID_SDK_ROOT": "/opt/android/sdk",
+    "JAVA_HOME": "/usr/lib/jvm/temurin-21-jdk",
+    "GRADLE_USER_HOME": "/home/vscode/.gradle"
+  },
+  "mounts": [
+    "source=yearos-gradle-cache,target=/home/vscode/.gradle,type=volume"
+  ],
+  "postCreateCommand": "bash .devcontainer/setup-and-verify.sh",
+  "postStartCommand": "bash .devcontainer/setup-and-verify.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "fwcd.kotlin",
+        "vscjava.vscode-gradle",
+        "redhat.vscode-xml"
+      ],
+      "settings": {
+        "java.jdt.ls.java.home": "/usr/lib/jvm/temurin-21-jdk",
+        "java.import.gradle.wrapper.enabled": true,
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}

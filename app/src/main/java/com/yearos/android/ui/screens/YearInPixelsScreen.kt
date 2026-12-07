@@ -60,6 +60,7 @@ import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 
 @Composable
 fun YearInPixelsScreen(
@@ -70,6 +71,7 @@ fun YearInPixelsScreen(
 ) {
     val context = LocalContext.current
     val ext = LocalYearOsColors.current
+    val haptics = rememberYearOsHaptics()
     val years = remember(state.currentYear, state.allGoals, state.focusSessions, state.habitLogs, state.journalEntries) {
         CalendarEngine.availableYears(
             goalYears = state.allGoals.map { it.targetYear } + state.currentYear,
@@ -170,7 +172,10 @@ fun YearInPixelsScreen(
                                         .heightIn(min = 48.dp)
                                         .clip(RoundedCornerShape(YearOsRadius.Full))
                                         .background(if (isCurr) MaterialTheme.colorScheme.surface else Color.Transparent)
-                                        .clickable { selectedYear = y }
+                                        .clickable {
+                                            if (selectedYear != y) haptics.tick()
+                                            selectedYear = y
+                                        }
                                         .padding(horizontal = YearOsSpacing.Sm, vertical = 10.dp)
                                         .testTag("year_selector_$y"),
                                     contentAlignment = Alignment.Center,
@@ -315,7 +320,10 @@ fun YearInPixelsScreen(
                                             .clip(RoundedCornerShape(YearOsRadius.Xs))
                                             .background(cellColor)
                                             .border(borderWidth, borderColor, RoundedCornerShape(YearOsRadius.Xs))
-                                            .clickable { selectedDayIso = day.dateIso }
+                                            .clickable {
+                                                haptics.tick()
+                                                selectedDayIso = day.dateIso
+                                            }
                                             .semantics { contentDescription = label }
                                             .testTag("pixel_cell_${day.dayOfYear}"),
                                     )
@@ -434,7 +442,10 @@ fun YearInPixelsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         TextButton(
-                            onClick = { onToggleRestDay(selectedDay.dateIso) },
+                            onClick = {
+                                haptics.toggle(!selectedDay.isRestDay)
+                                onToggleRestDay(selectedDay.dateIso)
+                            },
                             modifier = Modifier.testTag("pixel_toggle_rest_button"),
                         ) {
                             Icon(imageVector = Icons.Rounded.Hotel, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -442,7 +453,10 @@ fun YearInPixelsScreen(
                             Text(if (selectedDay.isRestDay) "Unmark rest day" else "Mark as rest day")
                         }
                         TextButton(
-                            onClick = { onOpenYearWrapped(selectedYear) },
+                            onClick = {
+                                haptics.tick()
+                                onOpenYearWrapped(selectedYear)
+                            },
                             modifier = Modifier.testTag("pixel_open_wrapped_button"),
                         ) {
                             Icon(imageVector = Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))

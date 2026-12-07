@@ -28,7 +28,9 @@ import com.yearos.android.data.repository.YearOsBackupBundle
 import com.yearos.android.data.repository.YearOsRepository
 import com.yearos.android.domain.CalendarEngine
 import com.yearos.android.ui.theme.ThemeMode
+import com.yearos.android.util.YearOsHaptics
 import com.yearos.android.worker.ReminderScheduler
+import com.yearos.android.worker.YearOsNotificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -215,6 +217,15 @@ class YearOsViewModel(
     )
 
     init {
+        // Ensure daily reminder schedules stay synchronized on app launch
+        viewModelScope.launch {
+            runCatching {
+                if (prefsRepo.getPreferencesOnce().onboardingCompleted) {
+                    syncRemindersFromPrefs()
+                }
+            }
+        }
+
         // Targeted single-shot midnight watcher (zero idle 1s polling)
         viewModelScope.launch {
             while (isActive) {
@@ -298,6 +309,24 @@ class YearOsViewModel(
         _liveFocusRemainingSeconds.value = null
         if (logged) {
             val isBreak = spec.modeLabel.equals("Break", ignoreCase = true)
+            val taskLabel = spec.activeTaskTitle.ifBlank { "Deep Focus" }
+            YearOsHaptics.celebrate(getApplication())
+            runCatching {
+                YearOsNotificationHelper.showNotification(
+                    context = getApplication(),
+                    channelId = YearOsNotificationHelper.CHANNEL_DEEP_FOCUS,
+                    notificationId = 2001,
+                    title = if (isBreak) "Break complete" else "Focus session complete",
+                    body = if (isBreak) {
+                        "$mins min break finished. Ready when you are."
+                    } else {
+                        "$mins min completed on \"$taskLabel\". Step away and take a breath."
+                    },
+                    destination = YearOsNotificationHelper.DEST_FOCUS,
+                    actionLabel = if (isBreak) "Start focus" else "Open Focus",
+                    isHighPriority = true,
+                )
+            }
             showBanner(if (isBreak) "$mins min Break complete" else "$mins min ${spec.modeLabel} session logged")
         }
     }
@@ -434,6 +463,14 @@ class YearOsViewModel(
         launchSingleFlight("unarchive_goal_${goal.id}") {
             repository.unarchiveGoal(goal)
             showBanner("Goal restored to active list")
+            onDone()
+        }
+    }
+
+    fun deleteGoal(goal: GoalEntity, onDone: () -> Unit = {}) {
+        launchSingleFlight("delete_goal_${goal.id}") {
+            repository.deleteGoal(goal.id)
+            showBanner("Goal deleted")
             onDone()
         }
     }
@@ -840,6 +877,12 @@ class YearOsViewModel(
                 habitReminderTimes = habitTimes,
             )
             showBanner("Reminder schedule updated")
+        }
+    }
+
+    fun syncRemindersNow() {
+        viewModelScope.launch {
+            runCatching { syncRemindersFromPrefs() }
         }
     }
 

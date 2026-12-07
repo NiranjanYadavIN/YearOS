@@ -1,6 +1,5 @@
 package com.yearos.android.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,12 +19,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material3.HorizontalDivider
@@ -44,14 +40,15 @@ import androidx.compose.ui.unit.dp
 import com.yearos.android.data.local.HabitEntity
 import com.yearos.android.domain.AnalyticsEngine
 import com.yearos.android.domain.CalendarEngine
+import com.yearos.android.ui.components.YearOsAnimatedCheckCircle
 import com.yearos.android.ui.components.YearOsCard
 import com.yearos.android.ui.components.YearOsContextualHeader
 import com.yearos.android.ui.components.YearOsEmptyState
 import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.MonoLabelTextStyle
-import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.rememberYearOsHaptics
 
 @Composable
 fun HabitTrackerScreen(
@@ -62,6 +59,7 @@ fun HabitTrackerScreen(
     onOpenHabitEditor: (Long?) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
+    val haptics = rememberYearOsHaptics()
     val todayIso = state.todayIso
     val last7Days = remember(todayIso) { CalendarEngine.last7DaysIso(todayIso) }
     val completedSet = remember(state.habitLogs) {
@@ -87,7 +85,10 @@ fun HabitTrackerScreen(
             onToggleTheme = onToggleTheme,
             trailingAction = {
                 Surface(
-                    onClick = { onOpenHabitEditor(null) },
+                    onClick = {
+                        haptics.tick()
+                        onOpenHabitEditor(null)
+                    },
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier
@@ -206,31 +207,35 @@ fun HabitTrackerScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Surface(
-                                shape = RoundedCornerShape(YearOsRadius.Xl),
-                                color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = YearOsSpacing.Md)) {
-                                    bucketHabits.forEachIndexed { idx, habit ->
-                                        if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                        val isDone = (habit.id to todayIso) in completedSet
-                                        val streak = AnalyticsEngine.calculateHabitStreakDays(
-                                            habit = habit,
-                                            logs = state.habitLogs,
-                                            dayNotes = state.dayNotes,
-                                            referenceTodayIso = todayIso,
-                                        )
-                                        HabitTrackerRow(
-                                            habit = habit,
-                                            isDone = isDone,
-                                            streakDays = streak,
-                                            scheduledToday = CalendarEngine.isHabitScheduledForDate(habit, todayIso),
-                                            onToggle = { onToggleHabitForDate(habit.id, todayIso) },
-                                            onEdit = { onOpenHabitEditor(habit.id) },
+                            YearOsCard {
+                                bucketHabits.forEachIndexed { idx, habit ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(
+                                            color = ext.subtleCardBorder,
+                                            modifier = Modifier.padding(start = 52.dp),
                                         )
                                     }
+                                    val isDone = (habit.id to todayIso) in completedSet
+                                    val streak = AnalyticsEngine.calculateHabitStreakDays(
+                                        habit = habit,
+                                        logs = state.habitLogs,
+                                        dayNotes = state.dayNotes,
+                                        referenceTodayIso = todayIso,
+                                    )
+                                    HabitTrackerRow(
+                                        habit = habit,
+                                        isDone = isDone,
+                                        streakDays = streak,
+                                        scheduledToday = CalendarEngine.isHabitScheduledForDate(habit, todayIso),
+                                        onToggle = {
+                                            if (isDone) haptics.toggle(false) else haptics.confirm()
+                                            onToggleHabitForDate(habit.id, todayIso)
+                                        },
+                                        onEdit = {
+                                            haptics.tick()
+                                            onOpenHabitEditor(habit.id)
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -253,23 +258,17 @@ private fun HabitTrackerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = YearOsSpacing.Sm)
+            .padding(vertical = YearOsSpacing.Xs)
             .testTag("habit_tracker_row_${habit.id}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
     ) {
-        IconButton(
-            onClick = onToggle,
-            modifier = Modifier
-                .size(48.dp)
-                .testTag("habit_toggle_${habit.id}"),
-        ) {
-            Icon(
-                imageVector = if (isDone) Icons.Rounded.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-                contentDescription = if (isDone) "Mark ${habit.title} incomplete" else "Mark ${habit.title} complete",
-                tint = if (isDone) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        YearOsAnimatedCheckCircle(
+            checked = isDone,
+            onCheckedChange = { onToggle() },
+            contentDescription = if (isDone) "Mark ${habit.title} incomplete" else "Mark ${habit.title} complete",
+            modifier = Modifier.testTag("habit_toggle_${habit.id}"),
+        )
         Column(
             modifier = Modifier
                 .weight(1f)
