@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,15 +58,27 @@ fun YearWrappedScreen(
 ) {
     val ext = LocalYearOsColors.current
     val context = LocalContext.current
-    val availableYears = remember(state.goals, state.focusSessions, state.habitLogs, state.journalEntries) {
+    val availableYears = remember(
+        state.allGoals,
+        state.focusSessions,
+        state.habitLogs,
+        state.journalEntries,
+        state.tasks,
+        state.taskLogs,
+        state.milestones,
+        state.dayNotes,
+    ) {
         CalendarEngine.availableYears(
-            goalYears = state.goals.map { it.targetYear },
+            goalYears = state.allGoals.map { it.targetYear },
             focusDates = state.focusSessions.map { it.dateIso },
             habitDates = state.habitLogs.map { it.dateIso },
             journalDates = state.journalEntries.map { it.dateIso },
+            taskDates = state.tasks.map { it.dateIso } + state.taskLogs.map { it.dateIso },
+            milestoneDates = state.milestones.mapNotNull { it.completedDateIso ?: it.dueDateIso.takeIf { d -> d.isNotBlank() } },
+            dayNoteDates = state.dayNotes.map { it.dateIso },
         )
     }
-    var selectedYear by remember { mutableIntStateOf(initialYear) }
+    var selectedYear by rememberSaveable { mutableIntStateOf(initialYear) }
 
     val wrapped = remember(
         selectedYear,
@@ -291,6 +304,11 @@ fun YearWrappedScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("wrapped_share_button"),
+            )
+            Text(
+                text = "Shares summary counts only (never raw journal or time capsule text) via your chosen external app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

@@ -1,7 +1,9 @@
 package com.yearos.android.data.repository
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
 import androidx.room.withTransaction
 import com.yearos.android.data.local.DailyTaskEntity
 import com.yearos.android.data.local.DayNoteEntity
@@ -24,10 +26,41 @@ import com.yearos.android.domain.CalendarEngine
 import com.yearos.android.worker.ReminderScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.io.IOException
 import java.util.GregorianCalendar
+import java.util.UUID
+
+open class BackupValidationException(message: String) : IllegalArgumentException(message)
+class BackupUnsupportedVersionException(version: Int) :
+    BackupValidationException("Unsupported backup format version ($version)")
+class BackupSizeExceededException(message: String) : BackupValidationException(message)
+class BackupIoException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+data class ValidatedBackupPlan(
+    val formatVersion: Int,
+    val exportedAtMillis: Long,
+    val preferences: UserPreferencesSnapshot,
+    val goals: List<GoalEntity>,
+    val milestones: List<MilestoneEntity>,
+    val habits: List<HabitEntity>,
+    val habitLogs: List<HabitLogEntity>,
+    val dailyTasks: List<DailyTaskEntity>,
+    val taskLogs: List<TaskLogEntity>,
+    val focusSessions: List<FocusSessionEntity>,
+    val journalEntries: List<JournalEntryEntity>,
+    val visionItems: List<VisionItemEntity>,
+    val lifeBalanceEntries: List<LifeBalanceEntity>,
+    val futureCapsules: List<FutureCapsuleEntity>,
+    val quarterlyResets: List<QuarterlyResetEntity>,
+    val dayNotes: List<DayNoteEntity>,
+    val embeddedVisionImages: Map<String, String>,
+    val omittedOrphansCount: Int,
+    val missingImagesCount: Int,
+)
 
 @Serializable
 data class YearOsBackupBundle(
@@ -47,9 +80,14 @@ data class YearOsBackupBundle(
     val futureCapsules: List<FutureCapsuleEntity>,
     val quarterlyResets: List<QuarterlyResetEntity>,
     val dayNotes: List<DayNoteEntity>,
+    val embeddedVisionImages: Map<String, String> = emptyMap(),
 ) {
     companion object {
-        const val CURRENT_FORMAT_VERSION = 1
+        const val CURRENT_FORMAT_VERSION = 2
+        const val MAX_BACKUP_FILE_BYTES = 25 * 1024 * 1024L
+        const val MAX_SINGLE_VISION_IMAGE_BYTES = 750 * 1024
+        const val MAX_TOTAL_VISION_IMAGE_BYTES = 12 * 1024 * 1024
+        const val MAX_IMAGE_DIMENSION_PX = 8192
     }
 }
 
@@ -64,6 +102,7 @@ class YearOsRepository(
     val allGoals: Flow<List<GoalEntity>> = dao.observeAllGoals()
     val milestones: Flow<List<MilestoneEntity>> = dao.observeAllMilestones()
     val habits: Flow<List<HabitEntity>> = dao.observeActiveHabits()
+    val allHabits: Flow<List<HabitEntity>> = dao.observeAllHabits()
     val habitLogs: Flow<List<HabitLogEntity>> = dao.observeAllHabitLogs()
     val tasks: Flow<List<DailyTaskEntity>> = dao.observeAllTasks()
     val taskLogs: Flow<List<TaskLogEntity>> = dao.observeAllTaskLogs()
@@ -93,30 +132,44 @@ class YearOsRepository(
     }
 
     suspend fun saveMilestone(milestone: MilestoneEntity): Long {
-        val id = dao.insertMilestone(milestone)
-        syncGoalCompletionFromMilestones(milestone.goalId)
-        return id
+        return db.withTransaction {
+            val id = dao.insertMilestone(milestone)
+            syncGoalCompletionFromMilestones(milestone.goalId)
+            id
+        }
+    }
+
+    suspend fun restoreMilestone(milestone: MilestoneEntity): Long {
+        return db.withTransaction {
+            val id = dao.insertMilestone(milestone)
+            syncGoalCompletionFromMilestones(milestone.goalId)
+            id
+        }
     }
 
     suspend fun toggleMilestone(milestone: MilestoneEntity) {
-        val next = !milestone.isCompleted
-        dao.updateMilestone(
-            milestone.copy(
-                isCompleted = next,
-                completedDateIso = if (next) CalendarEngine.todayIso() else null,
-            ),
-        )
-        syncGoalCompletionFromMilestones(milestone.goalId)
+        db.withTransaction {
+            val next = !milestone.isCompleted
+            dao.updateMilestone(
+                milestone.copy(
+                    isCompleted = next,
+                    completedDateIso = if (next) CalendarEngine.todayIso() else null,
+                ),
+            )
+            syncGoalCompletionFromMilestones(milestone.goalId)
+        }
     }
 
     suspend fun deleteMilestone(milestone: MilestoneEntity) {
-        dao.deleteMilestone(milestone.id)
-        syncGoalCompletionFromMilestones(milestone.goalId)
+        db.withTransaction {
+            dao.deleteMilestone(milestone.id)
+            syncGoalCompletionFromMilestones(milestone.goalId)
+        }
     }
 
     private suspend fun syncGoalCompletionFromMilestones(goalId: Long) {
-        val goal = dao.getAllGoalsOnce().firstOrNull { it.id == goalId } ?: return
-        val list = dao.getAllMilestonesOnce().filter { it.goalId == goalId }
+        val goal = dao.getGoalOnce(goalId) ?: return
+        val list = dao.getMilestonesForGoalOnce(goalId)
         if (list.isNotEmpty()) {
             val allDone = list.all { it.isCompleted }
             if (allDone != goal.isCompleted) {
@@ -133,22 +186,26 @@ class YearOsRepository(
     suspend fun saveHabit(habit: HabitEntity): Long = dao.insertHabit(habit)
     suspend fun getHabitOnce(habitId: Long): HabitEntity? = dao.getHabitOnce(habitId)
     suspend fun getActiveHabitsOnce(): List<HabitEntity> = dao.getAllHabitsOnce().filter { it.isActive }
+    suspend fun setHabitActive(habit: HabitEntity, isActive: Boolean) =
+        dao.updateHabit(habit.copy(isActive = isActive))
     suspend fun deleteHabit(habitId: Long) = dao.deleteHabit(habitId)
 
     suspend fun toggleHabitForDate(habitId: Long, dateIso: String) {
-        val existing = dao.getHabitLog(habitId, dateIso)
-        if (existing != null && existing.completed) {
-            dao.deleteHabitLog(habitId, dateIso)
-        } else {
-            dao.insertHabitLog(
-                HabitLogEntity(
-                    id = existing?.id ?: 0L,
-                    habitId = habitId,
-                    dateIso = dateIso,
-                    completed = true,
-                    completedAtMillis = System.currentTimeMillis(),
-                ),
-            )
+        db.withTransaction {
+            val existing = dao.getHabitLog(habitId, dateIso)
+            if (existing != null && existing.completed) {
+                dao.deleteHabitLog(habitId, dateIso)
+            } else {
+                dao.insertHabitLog(
+                    HabitLogEntity(
+                        id = existing?.id ?: 0L,
+                        habitId = habitId,
+                        dateIso = dateIso,
+                        completed = true,
+                        completedAtMillis = System.currentTimeMillis(),
+                    ),
+                )
+            }
         }
     }
 
@@ -156,25 +213,29 @@ class YearOsRepository(
     suspend fun getTaskOnce(taskId: Long): DailyTaskEntity? = dao.getTaskOnce(taskId)
     suspend fun getAllTasksOnce(): List<DailyTaskEntity> = dao.getAllTasksOnce()
     suspend fun toggleTask(task: DailyTaskEntity, dateIso: String = CalendarEngine.todayIso()) {
-        val existingLog = dao.getTaskLog(task.id, dateIso)
-        val currentlyDone = existingLog?.completed ?: (task.recurrence == "None" && task.dateIso == dateIso && task.isCompleted)
-        if (currentlyDone) {
-            dao.deleteTaskLog(task.id, dateIso)
-            if (task.isCompleted && (task.recurrence == "None" || task.dateIso == dateIso)) {
-                dao.updateTask(task.copy(isCompleted = false))
-            }
-        } else {
-            dao.insertTaskLog(
-                TaskLogEntity(
-                    id = existingLog?.id ?: 0L,
-                    taskId = task.id,
-                    dateIso = dateIso,
-                    completed = true,
-                    completedAtMillis = System.currentTimeMillis(),
-                ),
-            )
-            if (task.recurrence == "None" && !task.isCompleted) {
-                dao.updateTask(task.copy(isCompleted = true))
+        db.withTransaction {
+            val freshTask = dao.getTaskOnce(task.id) ?: return@withTransaction
+            val existingLog = dao.getTaskLog(freshTask.id, dateIso)
+            val currentlyDone = existingLog?.completed
+                ?: (freshTask.recurrence == "None" && freshTask.dateIso == dateIso && freshTask.isCompleted)
+            if (currentlyDone) {
+                dao.deleteTaskLog(freshTask.id, dateIso)
+                if (freshTask.isCompleted && (freshTask.recurrence == "None" || freshTask.dateIso == dateIso)) {
+                    dao.updateTask(freshTask.copy(isCompleted = false))
+                }
+            } else {
+                dao.insertTaskLog(
+                    TaskLogEntity(
+                        id = existingLog?.id ?: 0L,
+                        taskId = freshTask.id,
+                        dateIso = dateIso,
+                        completed = true,
+                        completedAtMillis = System.currentTimeMillis(),
+                    ),
+                )
+                if (freshTask.recurrence == "None" && !freshTask.isCompleted) {
+                    dao.updateTask(freshTask.copy(isCompleted = true))
+                }
             }
         }
     }
@@ -186,15 +247,18 @@ class YearOsRepository(
         durationMinutes: Int,
         modeLabel: String,
         completedAtEpochMillis: Long = System.currentTimeMillis(),
+        sessionId: String? = null,
     ) {
         val completionCal = GregorianCalendar().apply { timeInMillis = completedAtEpochMillis }
+        val isBreak = modeLabel.equals("Break", ignoreCase = true)
         dao.insertFocusSession(
             FocusSessionEntity(
-                taskTitle = taskTitle.ifBlank { "Deep focus session" },
+                taskTitle = taskTitle.ifBlank { if (isBreak) "Rest Break" else "Deep focus session" },
                 dateIso = CalendarEngine.calendarToIso(completionCal),
                 durationMinutes = durationMinutes.coerceAtLeast(1),
                 modeLabel = modeLabel.ifBlank { "Pomodoro" },
                 completedAtMillis = completedAtEpochMillis,
+                sessionId = sessionId?.takeIf { it.isNotBlank() },
             ),
         )
     }
@@ -207,15 +271,36 @@ class YearOsRepository(
         totalSeconds: Int,
         completedAtEpochMillis: Long,
     ): Boolean {
-        val claimed = prefsRepo.claimFocusTimerCompletion(sessionId, totalSeconds)
-        if (!claimed) return false
-        logFocusSession(
-            taskTitle = taskTitle,
-            durationMinutes = durationMinutes,
-            modeLabel = modeLabel,
-            completedAtEpochMillis = completedAtEpochMillis,
-        )
-        return true
+        val cleanSessionId = sessionId.trim()
+        if (cleanSessionId.isBlank()) return false
+
+        val timer = prefsRepo.focusTimerFlow.first()
+        val matchesActive = timer.sessionId == cleanSessionId
+        val matchesLegacyRunning = timer.sessionId.isEmpty() && timer.isRunning && cleanSessionId.startsWith("legacy_")
+        val existingSession = dao.getFocusSessionBySessionId(cleanSessionId)
+        if (!matchesActive && !matchesLegacyRunning && existingSession == null) {
+            return false
+        }
+
+        val isBreak = modeLabel.equals("Break", ignoreCase = true)
+        val completionCal = GregorianCalendar().apply { timeInMillis = completedAtEpochMillis }
+        if (existingSession == null) {
+            db.withTransaction {
+                if (dao.getFocusSessionBySessionId(cleanSessionId) == null) {
+                    dao.insertFocusSessionIfAbsent(
+                        FocusSessionEntity(
+                            taskTitle = taskTitle.ifBlank { if (isBreak) "Rest Break" else "Deep focus session" },
+                            dateIso = CalendarEngine.calendarToIso(completionCal),
+                            durationMinutes = durationMinutes.coerceAtLeast(1),
+                            modeLabel = modeLabel.ifBlank { "Pomodoro" },
+                            completedAtMillis = completedAtEpochMillis,
+                            sessionId = cleanSessionId,
+                        ),
+                    )
+                }
+            }
+        }
+        return prefsRepo.claimFocusTimerCompletion(cleanSessionId, totalSeconds)
     }
 
     suspend fun saveJournalEntry(entry: JournalEntryEntity): Long = dao.insertJournalEntry(entry)
@@ -257,19 +342,6 @@ class YearOsRepository(
         return if (parentDir == visionDir) targetFile else null
     }
 
-    private suspend fun cleanupOrphanedVisionFiles(retainedUris: Set<String>) {
-        withContext(Dispatchers.IO) {
-            val visionDir = File(appContext.filesDir, "vision")
-            if (!visionDir.exists()) return@withContext
-            val retainedPaths = retainedUris.mapNotNull { resolveInternalVisionFile(it)?.canonicalPath }.toSet()
-            visionDir.listFiles()?.forEach { file ->
-                if (file.canonicalPath !in retainedPaths) {
-                    file.delete()
-                }
-            }
-        }
-    }
-
     private suspend fun deleteAllVisionFiles() {
         withContext(Dispatchers.IO) {
             val visionDir = File(appContext.filesDir, "vision")
@@ -295,45 +367,53 @@ class YearOsRepository(
     }
 
     suspend fun saveQuarterlyReset(reset: QuarterlyResetEntity): Long {
-        val existing = dao.getQuarterlyResetByKey(reset.quarterKey)
-        val resolved = if (existing != null) reset.copy(id = existing.id) else reset
-        return dao.insertQuarterlyReset(resolved)
+        return db.withTransaction {
+            val existing = dao.getQuarterlyResetByKey(reset.quarterKey)
+            val resolved = if (existing != null) reset.copy(id = existing.id) else reset
+            dao.insertQuarterlyReset(resolved)
+        }
     }
 
     suspend fun saveDailyReflection(dateIso: String, reflection: String) {
-        val existing = dao.getAllDayNotesOnce().firstOrNull { it.dateIso == dateIso }
-        dao.upsertDayNote(
-            DayNoteEntity(
-                dateIso = dateIso,
-                quickNote = existing?.quickNote.orEmpty(),
-                dailyReflection = reflection,
-                isRestDay = existing?.isRestDay ?: false,
-            ),
-        )
+        db.withTransaction {
+            val existing = dao.getDayNoteOnce(dateIso)
+            dao.upsertDayNote(
+                DayNoteEntity(
+                    dateIso = dateIso,
+                    quickNote = existing?.quickNote.orEmpty(),
+                    dailyReflection = reflection,
+                    isRestDay = existing?.isRestDay ?: false,
+                ),
+            )
+        }
     }
 
     suspend fun saveQuickNote(dateIso: String, quickNote: String) {
-        val existing = dao.getAllDayNotesOnce().firstOrNull { it.dateIso == dateIso }
-        dao.upsertDayNote(
-            DayNoteEntity(
-                dateIso = dateIso,
-                quickNote = quickNote,
-                dailyReflection = existing?.dailyReflection.orEmpty(),
-                isRestDay = existing?.isRestDay ?: false,
-            ),
-        )
+        db.withTransaction {
+            val existing = dao.getDayNoteOnce(dateIso)
+            dao.upsertDayNote(
+                DayNoteEntity(
+                    dateIso = dateIso,
+                    quickNote = quickNote,
+                    dailyReflection = existing?.dailyReflection.orEmpty(),
+                    isRestDay = existing?.isRestDay ?: false,
+                ),
+            )
+        }
     }
 
     suspend fun toggleRestDay(dateIso: String) {
-        val existing = dao.getAllDayNotesOnce().firstOrNull { it.dateIso == dateIso }
-        dao.upsertDayNote(
-            DayNoteEntity(
-                dateIso = dateIso,
-                quickNote = existing?.quickNote.orEmpty(),
-                dailyReflection = existing?.dailyReflection.orEmpty(),
-                isRestDay = !(existing?.isRestDay ?: false),
-            ),
-        )
+        db.withTransaction {
+            val existing = dao.getDayNoteOnce(dateIso)
+            dao.upsertDayNote(
+                DayNoteEntity(
+                    dateIso = dateIso,
+                    quickNote = existing?.quickNote.orEmpty(),
+                    dailyReflection = existing?.dailyReflection.orEmpty(),
+                    isRestDay = !(existing?.isRestDay ?: false),
+                ),
+            )
+        }
     }
 
     suspend fun exportBackupBundle(recordTimestamp: Boolean = true): YearOsBackupBundle {
@@ -341,7 +421,32 @@ class YearOsRepository(
         if (recordTimestamp) {
             prefsRepo.recordBackupTimestamp(now)
         }
+        val visionItems = dao.getAllVisionItemsOnce()
+        val embeddedImages = withContext(Dispatchers.IO) {
+            var remainingBudget = YearOsBackupBundle.MAX_TOTAL_VISION_IMAGE_BYTES
+            buildMap {
+                visionItems.forEach { item ->
+                    val uri = item.imageUri
+                    if (uri.isNotBlank() && !containsKey(uri)) {
+                        val file = resolveInternalVisionFile(uri)
+                        if (file != null && file.exists() && file.isFile) {
+                            val fileLen = file.length()
+                            if (fileLen in 1L..YearOsBackupBundle.MAX_SINGLE_VISION_IMAGE_BYTES.toLong() &&
+                                fileLen <= remainingBudget
+                            ) {
+                                val bytes = runCatching { file.readBytes() }.getOrNull()
+                                if (bytes != null && bytes.isNotEmpty()) {
+                                    put(uri, Base64.encodeToString(bytes, Base64.NO_WRAP))
+                                    remainingBudget -= bytes.size
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return YearOsBackupBundle(
+            formatVersion = YearOsBackupBundle.CURRENT_FORMAT_VERSION,
             exportedAtMillis = now,
             preferences = prefsRepo.getPreferencesOnce(),
             goals = dao.getAllGoalsOnce(),
@@ -352,11 +457,12 @@ class YearOsRepository(
             taskLogs = dao.getAllTaskLogsOnce(),
             focusSessions = dao.getAllFocusSessionsOnce(),
             journalEntries = dao.getAllJournalEntriesOnce(),
-            visionItems = dao.getAllVisionItemsOnce(),
+            visionItems = visionItems,
             lifeBalanceEntries = dao.getAllLifeBalanceOnce(),
             futureCapsules = dao.getAllCapsulesOnce(),
             quarterlyResets = dao.getAllResetsOnce(),
             dayNotes = dao.getAllDayNotesOnce(),
+            embeddedVisionImages = embeddedImages,
         )
     }
 
@@ -381,7 +487,8 @@ class YearOsRepository(
         sb.appendLine()
         sb.appendLine("## Habits (${bundle.habits.size})")
         bundle.habits.forEach { h ->
-            sb.appendLine("- ${h.title} (${h.timeOfDay}, reminder ${h.reminderTime})")
+            val stateLabel = if (h.isActive) "Active" else "Paused"
+            sb.appendLine("- ${h.title} ($stateLabel, ${h.timeOfDay}, reminder ${h.reminderTime})")
         }
         sb.appendLine()
         sb.appendLine("## Journal Entries (${bundle.journalEntries.size})")
@@ -398,77 +505,370 @@ class YearOsRepository(
         return sb.toString()
     }
 
-    suspend fun restoreFromBackup(bundle: YearOsBackupBundle) {
-        require(bundle.formatVersion in 1..YearOsBackupBundle.CURRENT_FORMAT_VERSION) {
-            "Unsupported backup format version (${bundle.formatVersion})"
+    fun validateBackupBundle(bundle: YearOsBackupBundle): ValidatedBackupPlan {
+        if (bundle.formatVersion !in 1..YearOsBackupBundle.CURRENT_FORMAT_VERSION) {
+            throw BackupUnsupportedVersionException(bundle.formatVersion)
+        }
+        if (bundle.exportedAtMillis < 0L) {
+            throw BackupValidationException("Backup export timestamp is invalid.")
         }
 
-        val validGoals = bundle.goals.filter { it.title.isNotBlank() }
+        fun requireUniquePositiveIds(label: String, ids: List<Long>) {
+            val nonZero = ids.filter { it > 0L }
+            if (nonZero.size != nonZero.toSet().size) {
+                throw BackupValidationException("Backup contains duplicate $label IDs.")
+            }
+        }
+
+        requireUniquePositiveIds("goal", bundle.goals.map { it.id })
+        requireUniquePositiveIds("milestone", bundle.milestones.map { it.id })
+        requireUniquePositiveIds("habit", bundle.habits.map { it.id })
+        requireUniquePositiveIds("habit log", bundle.habitLogs.map { it.id })
+        requireUniquePositiveIds("task", bundle.dailyTasks.map { it.id })
+        requireUniquePositiveIds("task log", bundle.taskLogs.map { it.id })
+        requireUniquePositiveIds("focus session", bundle.focusSessions.map { it.id })
+        requireUniquePositiveIds("journal entry", bundle.journalEntries.map { it.id })
+        requireUniquePositiveIds("vision item", bundle.visionItems.map { it.id })
+        requireUniquePositiveIds("life balance entry", bundle.lifeBalanceEntries.map { it.id })
+        requireUniquePositiveIds("time capsule", bundle.futureCapsules.map { it.id })
+        requireUniquePositiveIds("quarterly reset", bundle.quarterlyResets.map { it.id })
+
+        val focusSessionIds = bundle.focusSessions.mapNotNull { it.sessionId?.trim()?.takeIf(String::isNotEmpty) }
+        if (focusSessionIds.size != focusSessionIds.toSet().size) {
+            throw BackupValidationException("Backup contains duplicate focus session identifiers.")
+        }
+
+        val dayNoteDates = bundle.dayNotes.map { it.dateIso }
+        if (dayNoteDates.size != dayNoteDates.toSet().size) {
+            throw BackupValidationException("Backup contains duplicate day note dates.")
+        }
+
+        val resetKeys = bundle.quarterlyResets.map { it.quarterKey }
+        if (resetKeys.size != resetKeys.toSet().size) {
+            throw BackupValidationException("Backup contains duplicate quarterly reset keys.")
+        }
+
+        val validGoals = bundle.goals.filter { it.title.isNotBlank() }.map { goal ->
+            if (!CalendarEngine.isValidIsoDate(goal.dueDateIso)) {
+                throw BackupValidationException("Goal '${goal.title}' has an invalid due date.")
+            }
+            if (goal.targetYear !in 1900..2200) {
+                throw BackupValidationException("Goal '${goal.title}' has an invalid target year.")
+            }
+            goal
+        }
         val goalIds = validGoals.map { it.id }.toSet()
-        val validMilestones = bundle.milestones.filter { it.title.isNotBlank() && it.goalId in goalIds }
-        val validHabits = bundle.habits
-            .filter { it.title.isNotBlank() }
-            .map { habit ->
-                if (habit.linkedGoalId != null && habit.linkedGoalId !in goalIds) {
-                    habit.copy(linkedGoalId = null)
-                } else {
-                    habit
-                }
+
+        var omittedOrphans = 0
+        val validMilestones = bundle.milestones.filter { it.title.isNotBlank() }.mapNotNull { milestone ->
+            if (!CalendarEngine.isValidIsoDate(milestone.dueDateIso)) {
+                throw BackupValidationException("Milestone '${milestone.title}' has an invalid due date.")
             }
-        val habitIds = validHabits.map { it.id }.toSet()
-        val validHabitLogs = bundle.habitLogs.filter { it.habitId in habitIds }
-        val validTasks = bundle.dailyTasks
-            .filter { it.title.isNotBlank() }
-            .map { task ->
-                if (task.linkedGoalId != null && task.linkedGoalId !in goalIds) {
-                    task.copy(linkedGoalId = null)
-                } else {
-                    task
-                }
-            }
-        val taskIds = validTasks.map { it.id }.toSet()
-        val validTaskLogs = if (bundle.taskLogs.isNotEmpty()) {
-            bundle.taskLogs.filter { it.taskId in taskIds }
-        } else {
-            validTasks
-                .filter { it.isCompleted }
-                .map { task ->
-                    TaskLogEntity(
-                        taskId = task.id,
-                        dateIso = task.dateIso,
-                        completed = true,
-                        completedAtMillis = task.createdAtMillis,
-                    )
-                }
-        }
-        val validVisionItems = bundle.visionItems.map { item ->
-            if (item.linkedGoalId != null && item.linkedGoalId !in goalIds) {
-                item.copy(linkedGoalId = null)
+            if (milestone.goalId !in goalIds) {
+                omittedOrphans++
+                null
             } else {
-                item
+                milestone
             }
         }
 
-        db.withTransaction {
-            clearDatabaseTables()
-            validGoals.forEach { dao.insertGoal(it) }
-            validMilestones.forEach { dao.insertMilestone(it) }
-            validHabits.forEach { dao.insertHabit(it) }
-            validHabitLogs.forEach { dao.insertHabitLog(it) }
-            validTasks.forEach { dao.insertTask(it) }
-            validTaskLogs.forEach { dao.insertTaskLog(it) }
-            bundle.focusSessions.forEach { dao.insertFocusSession(it) }
-            bundle.journalEntries.filter { it.content.isNotBlank() }.forEach { dao.insertJournalEntry(it) }
-            validVisionItems.forEach { dao.insertVisionItem(it) }
-            bundle.lifeBalanceEntries.forEach { dao.insertLifeBalance(it) }
-            bundle.futureCapsules.filter { it.title.isNotBlank() }.forEach { dao.insertCapsule(it) }
-            bundle.quarterlyResets.forEach { dao.insertQuarterlyReset(it) }
-            bundle.dayNotes.forEach { dao.upsertDayNote(it) }
+        val validHabits = bundle.habits.filter { it.title.isNotBlank() }.map { habit ->
+            if (habit.startDateIso.isNotBlank() && !CalendarEngine.isValidIsoDate(habit.startDateIso)) {
+                throw BackupValidationException("Habit '${habit.title}' has an invalid start date.")
+            }
+            if (habit.linkedGoalId != null && habit.linkedGoalId !in goalIds) {
+                omittedOrphans++
+                habit.copy(linkedGoalId = null)
+            } else {
+                habit
+            }
         }
-        cleanupOrphanedVisionFiles(validVisionItems.map { it.imageUri }.toSet())
-        ReminderScheduler.cancelFocusCompletion(appContext)
-        prefsRepo.saveFocusTimerState(FocusTimerPersistedState())
-        prefsRepo.restoreSnapshot(bundle.preferences)
+        val habitIds = validHabits.map { it.id }.toSet()
+
+        val validHabitLogs = bundle.habitLogs.mapNotNull { log ->
+            if (!CalendarEngine.isValidIsoDate(log.dateIso)) {
+                throw BackupValidationException("Habit log contains invalid date '${log.dateIso}'.")
+            }
+            if (log.habitId !in habitIds) {
+                omittedOrphans++
+                null
+            } else {
+                log
+            }
+        }
+        if (validHabitLogs.map { it.habitId to it.dateIso }.let { it.size != it.toSet().size }) {
+            throw BackupValidationException("Backup contains duplicate habit completion logs.")
+        }
+
+        val validTasks = bundle.dailyTasks.filter { it.title.isNotBlank() }.map { task ->
+            if (!CalendarEngine.isValidIsoDate(task.dateIso)) {
+                throw BackupValidationException("Task '${task.title}' has an invalid date.")
+            }
+            if (task.durationMinutes < 0) {
+                throw BackupValidationException("Task '${task.title}' has negative duration.")
+            }
+            if (task.linkedGoalId != null && task.linkedGoalId !in goalIds) {
+                omittedOrphans++
+                task.copy(linkedGoalId = null)
+            } else {
+                task
+            }
+        }
+        val taskIds = validTasks.map { it.id }.toSet()
+
+        val validTaskLogs = if (bundle.taskLogs.isNotEmpty()) {
+            bundle.taskLogs.mapNotNull { log ->
+                if (!CalendarEngine.isValidIsoDate(log.dateIso)) {
+                    throw BackupValidationException("Task log contains invalid date '${log.dateIso}'.")
+                }
+                if (log.taskId !in taskIds) {
+                    omittedOrphans++
+                    null
+                } else {
+                    log
+                }
+            }
+        } else {
+            validTasks.filter { it.isCompleted }.map { task ->
+                TaskLogEntity(
+                    taskId = task.id,
+                    dateIso = task.dateIso,
+                    completed = true,
+                    completedAtMillis = task.createdAtMillis,
+                )
+            }
+        }
+        if (validTaskLogs.map { it.taskId to it.dateIso }.let { it.size != it.toSet().size }) {
+            throw BackupValidationException("Backup contains duplicate task completion logs.")
+        }
+
+        val validFocus = bundle.focusSessions.map { session ->
+            if (!CalendarEngine.isValidIsoDate(session.dateIso) || session.durationMinutes <= 0) {
+                throw BackupValidationException("Focus session record contains invalid date or duration.")
+            }
+            session
+        }
+        val validJournals = bundle.journalEntries.filter { it.content.isNotBlank() }.map { entry ->
+            if (!CalendarEngine.isValidIsoDate(entry.dateIso)) {
+                throw BackupValidationException("Journal entry contains invalid date '${entry.dateIso}'.")
+            }
+            entry
+        }
+        val validLifeBalance = bundle.lifeBalanceEntries.map { entry ->
+            if (!CalendarEngine.isValidIsoDate(entry.dateIso)) {
+                throw BackupValidationException("Life balance entry contains invalid date '${entry.dateIso}'.")
+            }
+            val scores = listOf(
+                entry.health, entry.career, entry.finances, entry.relationships,
+                entry.personalGrowth, entry.mentalWellbeing, entry.recreation,
+            )
+            if (scores.any { it !in 1..10 }) {
+                throw BackupValidationException("Life balance entry contains out-of-range scores.")
+            }
+            entry
+        }
+        val validCapsules = bundle.futureCapsules.filter { it.title.isNotBlank() }.map { capsule ->
+            if (!CalendarEngine.isValidIsoDate(capsule.writtenDateIso) ||
+                !CalendarEngine.isValidIsoDate(capsule.unlockDateIso)
+            ) {
+                throw BackupValidationException("Time capsule '${capsule.title}' contains invalid dates.")
+            }
+            capsule
+        }
+        val validDayNotes = bundle.dayNotes.map { note ->
+            if (!CalendarEngine.isValidIsoDate(note.dateIso)) {
+                throw BackupValidationException("Day note contains invalid date '${note.dateIso}'.")
+            }
+            note
+        }
+
+        var totalImageBytes = 0
+        bundle.embeddedVisionImages.forEach { (key, b64) ->
+            if (key.isBlank() || b64.isBlank()) {
+                throw BackupValidationException("Backup contains malformed embedded image entry.")
+            }
+            if (b64.length > YearOsBackupBundle.MAX_SINGLE_VISION_IMAGE_BYTES * 2) {
+                throw BackupSizeExceededException("An embedded vision board photo exceeds allowed backup size.")
+            }
+            val approxBytes = (b64.length * 3) / 4
+            totalImageBytes += approxBytes
+            if (totalImageBytes > YearOsBackupBundle.MAX_TOTAL_VISION_IMAGE_BYTES + 4096) {
+                throw BackupSizeExceededException("Total embedded vision board images exceed 12 MB limit.")
+            }
+        }
+
+        var missingImages = 0
+        val validVision = bundle.visionItems.filter { it.title.isNotBlank() }.map { item ->
+            if (item.targetYear !in 1900..2200) {
+                throw BackupValidationException("Vision item '${item.title}' has an invalid target year.")
+            }
+            val safeUri = when {
+                item.imageUri.isBlank() -> ""
+                bundle.embeddedVisionImages.containsKey(item.imageUri) -> item.imageUri
+                resolveInternalVisionFile(item.imageUri) != null -> {
+                    if (resolveInternalVisionFile(item.imageUri)?.exists() != true) {
+                        missingImages++
+                    }
+                    item.imageUri
+                }
+                else -> {
+                    missingImages++
+                    ""
+                }
+            }
+            val normalizedGoalId = if (item.linkedGoalId != null && item.linkedGoalId !in goalIds) {
+                omittedOrphans++
+                null
+            } else {
+                item.linkedGoalId
+            }
+            item.copy(imageUri = safeUri, linkedGoalId = normalizedGoalId)
+        }
+
+        return ValidatedBackupPlan(
+            formatVersion = bundle.formatVersion,
+            exportedAtMillis = bundle.exportedAtMillis,
+            preferences = bundle.preferences,
+            goals = validGoals,
+            milestones = validMilestones,
+            habits = validHabits,
+            habitLogs = validHabitLogs,
+            dailyTasks = validTasks,
+            taskLogs = validTaskLogs,
+            focusSessions = validFocus,
+            journalEntries = validJournals,
+            visionItems = validVision,
+            lifeBalanceEntries = validLifeBalance,
+            futureCapsules = validCapsules,
+            quarterlyResets = bundle.quarterlyResets,
+            dayNotes = validDayNotes,
+            embeddedVisionImages = bundle.embeddedVisionImages,
+            omittedOrphansCount = omittedOrphans,
+            missingImagesCount = missingImages,
+        )
+    }
+
+    suspend fun restoreFromBackup(bundle: YearOsBackupBundle) {
+        val plan = validateBackupBundle(bundle)
+        val previousPrefs = prefsRepo.getPreferencesOnce()
+        val previousTimer = prefsRepo.focusTimerFlow.first()
+
+        val visionDir = File(appContext.filesDir, "vision")
+        val stagingDir = File(appContext.filesDir, "vision_staging_${UUID.randomUUID()}")
+        val backupDir = File(appContext.filesDir, "vision_prev_${UUID.randomUUID()}")
+        var stagedCommitted = false
+
+        try {
+            val remappedVisionItems = withContext(Dispatchers.IO) {
+                if (!stagingDir.mkdirs()) {
+                    throw BackupIoException("Unable to prepare temporary staging folder.")
+                }
+                val uriToFinalUri = mutableMapOf<String, String>()
+                var totalDecodedBytes = 0
+                plan.embeddedVisionImages.forEach { (origUri, encoded) ->
+                    val decoded = try {
+                        Base64.decode(encoded, Base64.DEFAULT)
+                    } catch (e: IllegalArgumentException) {
+                        throw BackupValidationException("Corrupted base64 vision image in backup.")
+                    }
+                    if (decoded.size > YearOsBackupBundle.MAX_SINGLE_VISION_IMAGE_BYTES) {
+                        throw BackupSizeExceededException("Embedded image exceeds single-image limit.")
+                    }
+                    totalDecodedBytes += decoded.size
+                    if (totalDecodedBytes > YearOsBackupBundle.MAX_TOTAL_VISION_IMAGE_BYTES) {
+                        throw BackupSizeExceededException("Total embedded images exceed 12 MB limit.")
+                    }
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    runCatching { BitmapFactory.decodeByteArray(decoded, 0, decoded.size, boundsOpts) }
+                    if (boundsOpts.outWidth > YearOsBackupBundle.MAX_IMAGE_DIMENSION_PX ||
+                        boundsOpts.outHeight > YearOsBackupBundle.MAX_IMAGE_DIMENSION_PX
+                    ) {
+                        throw BackupValidationException("Embedded image dimensions exceed safe maximum.")
+                    }
+                    val fileName = "vision_${UUID.randomUUID()}.jpg"
+                    val stagedFile = File(stagingDir, fileName)
+                    stagedFile.writeBytes(decoded)
+                    uriToFinalUri[origUri] = Uri.fromFile(File(visionDir, fileName)).toString()
+                }
+                // Preserve existing local files for legacy v1 backups without embedded image map
+                plan.visionItems.map { item ->
+                    val mapped = uriToFinalUri[item.imageUri]
+                    if (mapped != null) {
+                        item.copy(imageUri = mapped)
+                    } else {
+                        val existingFile = resolveInternalVisionFile(item.imageUri)
+                        if (existingFile != null && existingFile.exists()) {
+                            val copiedName = existingFile.name
+                            existingFile.copyTo(File(stagingDir, copiedName), overwrite = true)
+                            item.copy(imageUri = Uri.fromFile(File(visionDir, copiedName)).toString())
+                        } else {
+                            item
+                        }
+                    }
+                }
+            }
+
+            // Stage filesystem swap & commit Room + DataStore recoverably
+            withContext(Dispatchers.IO) {
+                if (visionDir.exists() && !visionDir.renameTo(backupDir)) {
+                    throw BackupIoException("Unable to stage existing Vision Board photos for rollback.")
+                }
+                if (!stagingDir.renameTo(visionDir)) {
+                    backupDir.renameTo(visionDir)
+                    throw BackupIoException("Unable to move restored Vision Board photos into storage.")
+                }
+            }
+            stagedCommitted = true
+
+            db.withTransaction {
+                clearDatabaseTables()
+                plan.goals.forEach { dao.insertGoal(it) }
+                plan.milestones.forEach { dao.insertMilestone(it) }
+                plan.habits.forEach { dao.insertHabit(it) }
+                plan.habitLogs.forEach { dao.insertHabitLog(it) }
+                plan.dailyTasks.forEach { dao.insertTask(it) }
+                plan.taskLogs.forEach { dao.insertTaskLog(it) }
+                plan.focusSessions.forEach { dao.insertFocusSession(it) }
+                plan.journalEntries.forEach { dao.insertJournalEntry(it) }
+                remappedVisionItems.forEach { dao.insertVisionItem(it) }
+                plan.lifeBalanceEntries.forEach { dao.insertLifeBalance(it) }
+                plan.futureCapsules.forEach { dao.insertCapsule(it) }
+                plan.quarterlyResets.forEach { dao.insertQuarterlyReset(it) }
+                plan.dayNotes.forEach { dao.upsertDayNote(it) }
+            }
+
+            try {
+                ReminderScheduler.cancelFocusCompletion(appContext)
+                prefsRepo.saveFocusTimerState(FocusTimerPersistedState())
+                prefsRepo.restoreSnapshot(plan.preferences)
+            } catch (e: Throwable) {
+                runCatching {
+                    prefsRepo.restoreSnapshot(previousPrefs)
+                    prefsRepo.saveFocusTimerState(previousTimer)
+                }
+                throw e
+            }
+
+            withContext(Dispatchers.IO) {
+                if (backupDir.exists()) backupDir.deleteRecursively()
+            }
+        } catch (t: Throwable) {
+            if (stagedCommitted) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (visionDir.exists()) visionDir.deleteRecursively()
+                        if (backupDir.exists()) backupDir.renameTo(visionDir)
+                    }
+                }
+            }
+            throw t
+        } finally {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (stagingDir.exists()) stagingDir.deleteRecursively()
+                }
+            }
+        }
     }
 
     suspend fun deleteAllLocalData() {

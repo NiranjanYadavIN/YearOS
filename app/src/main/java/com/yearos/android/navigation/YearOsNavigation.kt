@@ -20,9 +20,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -37,9 +42,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.yearos.android.data.local.DailyTaskEntity
+import com.yearos.android.data.local.HabitEntity
 import com.yearos.android.ui.components.MainTab
+import com.yearos.android.ui.components.UniversalQuickAddSheet
 import com.yearos.android.ui.components.YearOsFeedbackBanner
 import com.yearos.android.ui.components.YearOsFloatingNavBar
+import com.yearos.android.ui.components.YearOsSpotlightCoachOverlay
 import com.yearos.android.ui.screens.ComebackModeScreen
 import com.yearos.android.ui.screens.DailyPlannerScreen
 import com.yearos.android.ui.screens.DeepFocusScreen
@@ -77,7 +86,7 @@ import kotlinx.serialization.Serializable
 @Serializable object YouRoute
 @Serializable data class GoalDetailRoute(val goalId: Long)
 @Serializable object HabitTrackerRoute
-@Serializable data class HabitEditorRoute(val habitId: Long? = null)
+@Serializable data class HabitEditorRoute(val habitId: Long? = null, val initialGoalId: Long? = null)
 @Serializable object DailyPlannerRoute
 @Serializable data class TaskEditorRoute(val taskId: Long? = null, val initialDateIso: String? = null)
 @Serializable object DeepFocusRoute
@@ -104,6 +113,8 @@ fun YearOsAppShell(
     val ext = LocalYearOsColors.current
     val reducedMotion = LocalReducedMotion.current
     val context = LocalContext.current
+    var showQuickAddSheet by rememberSaveable { mutableStateOf(false) }
+    var showQuickTourOverlay by rememberSaveable { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -125,14 +136,8 @@ fun YearOsAppShell(
 
     val onToggleTheme = { viewModel.toggleThemeQuickly(ext.isDark) }
 
-    LaunchedEffect(state.preferences.notificationPromptShown) {
-        if (!state.preferences.notificationPromptShown) {
-            viewModel.markNotificationPromptShown()
-            requestNotificationPermissionIfNeeded()
-        }
-    }
-
-    LaunchedEffect(notificationDestination) {
+    LaunchedEffect(notificationDestination, state.preferences.onboardingCompleted) {
+        if (!state.preferences.onboardingCompleted) return@LaunchedEffect
         val dest = notificationDestination ?: return@LaunchedEffect
         when (dest) {
             YearOsNotificationHelper.DEST_HABITS -> navController.navigate(HabitTrackerRoute) {
@@ -170,7 +175,11 @@ fun YearOsAppShell(
         else -> null
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
         val isTopLevelRoute: (NavBackStackEntry) -> Boolean = { entry ->
             val dest = entry.destination
             dest.hasRoute<TodayRoute>() ||
@@ -227,11 +236,33 @@ fun YearOsAppShell(
                             launchSingleTop = true
                         }
                     },
+                    onCompleteWithResult = { name, priorities, goal, habit, onResult ->
+                        viewModel.completeOnboarding(name, priorities, goal, habit) { ok, msg ->
+                            onResult(ok, msg)
+                            if (ok) {
+                                navController.navigate(TodayRoute) {
+                                    popUpTo<OnboardingRoute> { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
+                    },
                     onSkip = {
                         viewModel.completeOnboarding("", emptyList(), "", "")
                         navController.navigate(TodayRoute) {
                             popUpTo<OnboardingRoute> { inclusive = true }
                             launchSingleTop = true
+                        }
+                    },
+                    onSkipWithResult = { onResult ->
+                        viewModel.completeOnboarding("", emptyList(), "", "") { ok, msg ->
+                            onResult(ok, msg)
+                            if (ok) {
+                                navController.navigate(TodayRoute) {
+                                    popUpTo<OnboardingRoute> { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
                         }
                     },
                 )
@@ -268,6 +299,11 @@ fun YearOsAppShell(
                         }
                     },
                     onOpenJournal = { navController.navigate(JournalRoute) },
+                    onOpenQuickAdd = { showQuickAddSheet = true },
+                    onStartFocusWithTask = { taskTitle ->
+                        viewModel.updateFocusTaskTitle(taskTitle)
+                        navController.navigate(DeepFocusRoute)
+                    },
                 )
             }
 
@@ -283,6 +319,16 @@ fun YearOsAppShell(
                             dueDateIso = dueIso,
                             whyNote = why,
                         )
+                    },
+                    onCreateGoalWithResult = { title, category, dueIso, why, onResult ->
+                        viewModel.saveGoal(
+                            title = title,
+                            category = category,
+                            dueDateIso = dueIso,
+                            whyNote = why,
+                        ) { ok, _, msg ->
+                            onResult(ok, msg)
+                        }
                     },
                 )
             }
@@ -311,6 +357,9 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onSelectThemeMode = { mode -> viewModel.setThemeMode(mode) },
                     onUpdateProfile = { name, priorities -> viewModel.updateProfile(name, priorities) },
+                    onUpdateProfileWithResult = { name, priorities, onResult ->
+                        viewModel.updateProfile(name, priorities, onResult)
+                    },
                     onOpenJournal = { navController.navigate(JournalRoute) },
                     onOpenVisionBoard = { navController.navigate(VisionBoardRoute) },
                     onOpenFutureSelf = { navController.navigate(FutureSelfRoute) },
@@ -319,6 +368,14 @@ fun YearOsAppShell(
                     onOpenYearWrapped = { year -> navController.navigate(YearWrappedRoute(year)) },
                     onOpenNotifications = { navController.navigate(NotificationPrefsRoute) },
                     onOpenPrivacyData = { navController.navigate(PrivacyDataRoute) },
+                    onReplayCoachMarks = {
+                        showQuickTourOverlay = true
+                        navController.navigate(TodayRoute) {
+                            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    },
                 )
             }
 
@@ -331,6 +388,11 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onSaveGoal = { id, title, cat, dueIso, why ->
                         viewModel.saveGoal(id, title, cat, dueIso, why)
+                    },
+                    onSaveGoalWithResult = { id, title, cat, dueIso, why, onResult ->
+                        viewModel.saveGoal(id, title, cat, dueIso, why) { ok, _, msg ->
+                            onResult(ok, msg)
+                        }
                     },
                     onToggleGoalComplete = { goal -> viewModel.toggleGoalComplete(goal) },
                     onArchiveGoal = { goal ->
@@ -348,6 +410,9 @@ fun YearOsAppShell(
                     onToggleMilestone = { m -> viewModel.toggleMilestone(m) },
                     onDeleteMilestone = { m -> viewModel.deleteMilestone(m) },
                     onOpenHabitEditor = { habitId -> navController.navigate(HabitEditorRoute(habitId)) },
+                    onOpenHabitEditorForGoal = { habitId, initialGoalId ->
+                        navController.navigate(HabitEditorRoute(habitId, initialGoalId))
+                    },
                 )
             }
 
@@ -358,6 +423,11 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onToggleHabitForDate = { id, date -> viewModel.toggleHabitForDate(id, date) },
                     onOpenHabitEditor = { id -> navController.navigate(HabitEditorRoute(id)) },
+                    onSetHabitActive = { habitId, isActive ->
+                        state.allHabits.firstOrNull { it.id == habitId }?.let { habit ->
+                            viewModel.setHabitActive(habit, isActive)
+                        }
+                    },
                 )
             }
 
@@ -365,11 +435,22 @@ fun YearOsAppShell(
                 val route = entry.toRoute<HabitEditorRoute>()
                 HabitEditorScreen(
                     habitId = route.habitId,
+                    initialGoalId = route.initialGoalId,
                     state = state,
                     onBack = { navController.safePopBackStack(entry) },
                     onToggleTheme = onToggleTheme,
                     onSaveHabit = { habit ->
                         viewModel.saveHabit(habit) { navController.safePopBackStack(entry) }
+                    },
+                    onSaveHabitWithResult = { habit, onResult ->
+                        viewModel.saveHabit(
+                            habit = habit,
+                            onDone = {
+                                onResult(true, null)
+                                navController.safePopBackStack(entry)
+                            },
+                            onError = { msg -> onResult(false, msg) },
+                        )
                     },
                     onDeleteHabit = { habitId ->
                         viewModel.deleteHabit(habitId) { navController.safePopBackStack(entry) }
@@ -387,6 +468,12 @@ fun YearOsAppShell(
                     },
                     onToggleTask = { task, dateIso -> viewModel.toggleTask(task, dateIso) },
                     onSaveQuickNote = { dateIso, note -> viewModel.saveQuickNote(dateIso, note) },
+                    onSaveQuickNoteWithResult = { dateIso, note, onResult ->
+                        viewModel.saveQuickNote(dateIso, note, onResult)
+                    },
+                    onQuickNoteDraftChanged = { dateIso, note ->
+                        viewModel.updatePlannerQuickNoteDraft(dateIso, note)
+                    },
                     onToggleRestDay = { dateIso -> viewModel.toggleRestDay(dateIso) },
                 )
             }
@@ -401,6 +488,16 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onSaveTask = { task ->
                         viewModel.saveTask(task) { navController.safePopBackStack(entry) }
+                    },
+                    onSaveTaskWithResult = { task, onResult ->
+                        viewModel.saveTask(
+                            task = task,
+                            onDone = {
+                                onResult(true, null)
+                                navController.safePopBackStack(entry)
+                            },
+                            onError = { msg -> onResult(false, msg) },
+                        )
                     },
                     onDeleteTask = { taskId ->
                         viewModel.deleteTask(taskId) { navController.safePopBackStack(entry) }
@@ -426,8 +523,20 @@ fun YearOsAppShell(
                     onBack = { navController.safePopBackStack(entry) },
                     onToggleTheme = onToggleTheme,
                     onUnlockJournal = { viewModel.setJournalUnlocked(true) },
-                    onSaveEntry = { mood, prompt, content, gratitude ->
-                        viewModel.saveJournalEntry(mood, prompt, content, gratitude)
+                    onSaveEntry = { mood, prompt, content, gratitude, entryId, dateIso, createdAtMillis, onResult ->
+                        viewModel.saveJournalEntry(
+                            mood = mood,
+                            promptText = prompt,
+                            content = content,
+                            gratitudeNote = gratitude,
+                            entryId = entryId,
+                            dateIso = dateIso,
+                            createdAtMillis = createdAtMillis,
+                            onResult = onResult,
+                        )
+                    },
+                    onDraftChanged = { mood, promptIdx, content, gratitude ->
+                        viewModel.updateJournalDraft(mood, promptIdx, content, gratitude)
                     },
                     onDeleteEntry = { id -> viewModel.deleteJournalEntry(id) },
                 )
@@ -440,6 +549,9 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onSaveVisionItem = { title, sub, quote, img, date, goalId, yr ->
                         viewModel.saveVisionItem(title, sub, quote, img, date, goalId, yr)
+                    },
+                    onSaveVisionItemWithResult = { title, sub, quote, img, date, goalId, yr, onResult ->
+                        viewModel.saveVisionItem(title, sub, quote, img, date, goalId, yr, onResult)
                     },
                     onUpdateVisionImage = { item, newUri ->
                         viewModel.updateVisionItemImage(item, newUri)
@@ -456,6 +568,9 @@ fun YearOsAppShell(
                     onSaveCheckIn = { h, c, f, r, pg, mw, rec ->
                         viewModel.saveLifeBalance(h, c, f, r, pg, mw, rec)
                     },
+                    onSaveCheckInWithResult = { h, c, f, r, pg, mw, rec, onResult ->
+                        viewModel.saveLifeBalance(h, c, f, r, pg, mw, rec, onResult)
+                    },
                 )
             }
 
@@ -466,6 +581,12 @@ fun YearOsAppShell(
                     onToggleTheme = onToggleTheme,
                     onSaveReset = { qKey, wins, letGo, pillars ->
                         viewModel.saveQuarterlyReset(qKey, wins, letGo, pillars)
+                    },
+                    onSaveResetWithResult = { qKey, wins, letGo, pillars, onResult ->
+                        viewModel.saveQuarterlyReset(qKey, wins, letGo, pillars, onResult)
+                    },
+                    onDraftChanged = { qKey, wins, letGo, p1, p2, p3 ->
+                        viewModel.updateResetDraft(qKey, wins, letGo, listOf(p1, p2, p3))
                     },
                 )
             }
@@ -478,6 +599,9 @@ fun YearOsAppShell(
                     onStartGentleRestart = { steps, softRamp ->
                         viewModel.activateComebackRestart(steps, softRamp)
                     },
+                    onStartGentleRestartWithResult = { steps, softRamp, onResult ->
+                        viewModel.activateComebackRestart(steps, softRamp, onResult)
+                    },
                 )
             }
 
@@ -486,8 +610,11 @@ fun YearOsAppShell(
                     state = state,
                     onBack = { navController.safePopBackStack(entry) },
                     onToggleTheme = onToggleTheme,
-                    onSealCapsule = { title, body, promise, unlockIso ->
-                        viewModel.saveCapsule(title, body, promise, unlockIso)
+                    onSealCapsule = { title, body, promise, unlockIso, onResult ->
+                        viewModel.saveCapsule(title, body, promise, unlockIso, onResult)
+                    },
+                    onDraftChanged = { title, body, promise, unlockIso ->
+                        viewModel.updateCapsuleDraft(title, body, promise, unlockIso)
                     },
                     onOpenCapsule = { capsule -> viewModel.openCapsule(capsule) },
                     onDeleteCapsule = { capsuleId -> viewModel.deleteCapsule(capsuleId) },
@@ -530,7 +657,9 @@ fun YearOsAppShell(
                     onToggleBiometricLock = { enabled -> viewModel.setBiometricLock(enabled) },
                     onExportJson = { uri -> viewModel.exportJsonToUri(uri) },
                     onExportMarkdown = { uri -> viewModel.exportMarkdownToUri(uri) },
-                    onRestoreBackup = { uri -> viewModel.restoreBackupFromUri(uri) },
+                    onInspectBackup = { uri -> viewModel.inspectBackupFromUri(uri) },
+                    onConfirmRestoreBackup = { uri -> viewModel.confirmRestoreBackup(uri) },
+                    onDismissBackupPreview = { viewModel.dismissBackupPreview() },
                     onDeleteAllData = {
                         viewModel.deleteAllLocalData {
                             navController.navigate(OnboardingRoute) {
@@ -567,7 +696,11 @@ fun YearOsAppShell(
             )
         }
 
-        // Feedback Banner Overlay
+        // Feedback & Undo Banner Overlay
+        val activeUndo = state.undoAction
+        val bannerVisible = activeUndo != null || state.statusBannerMessage != null
+        val bannerText = activeUndo?.message ?: state.statusBannerMessage.orEmpty()
+        val bannerIsError = activeUndo == null && state.statusBannerIsError
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -577,11 +710,94 @@ fun YearOsAppShell(
             contentAlignment = Alignment.TopCenter,
         ) {
             YearOsFeedbackBanner(
-                visible = state.statusBannerMessage != null,
-                message = state.statusBannerMessage.orEmpty(),
-                isError = state.statusBannerIsError,
+                visible = bannerVisible,
+                message = bannerText,
+                isError = bannerIsError,
+                actionLabel = activeUndo?.actionLabel,
+                onAction = if (activeUndo != null) {
+                    { viewModel.performUndo() }
+                } else null,
+                onDismiss = if (activeUndo != null) {
+                    { viewModel.dismissUndo() }
+                } else {
+                    { viewModel.dismissBanner() }
+                },
                 modifier = Modifier.widthIn(max = 560.dp),
             )
+        }
+
+        val shouldShowCoachTour = !state.isLoading &&
+            currentDest?.hasRoute<TodayRoute>() == true &&
+            (showQuickTourOverlay || (state.preferences.onboardingCompleted && !state.preferences.coachMarksCompleted))
+        if (shouldShowCoachTour) {
+            YearOsSpotlightCoachOverlay(
+                onFinish = {
+                    showQuickTourOverlay = false
+                    viewModel.setCoachMarksCompleted(true)
+                },
+                onDismiss = {
+                    showQuickTourOverlay = false
+                    viewModel.setCoachMarksCompleted(true)
+                },
+            )
+        }
+
+        if (showQuickAddSheet) {
+            UniversalQuickAddSheet(
+                biometricJournalLock = state.preferences.biometricJournalLock,
+                journalUnlocked = state.isJournalUnlocked,
+                onDismiss = { showQuickAddSheet = false },
+                onCreateTask = { title, dateIso, onResult ->
+                    viewModel.saveTask(
+                        task = DailyTaskEntity(
+                            title = title,
+                            dateIso = dateIso,
+                            isTopPriority = true,
+                            durationMinutes = 30,
+                        ),
+                        onDone = { onResult(true, null) },
+                        onError = { msg -> onResult(false, msg) },
+                    )
+                },
+                onCreateHabit = { title, category, onResult ->
+                    val timeOfDay = when (category) {
+                        "Health" -> "Morning"
+                        "Creativity" -> "Evening"
+                        else -> "Daytime"
+                    }
+                    viewModel.saveHabit(
+                        habit = HabitEntity(
+                            title = title,
+                            timeOfDay = timeOfDay,
+                            reminderTime = "08:00",
+                            startDateIso = state.todayIso,
+                        ),
+                        onDone = { onResult(true, null) },
+                        onError = { msg -> onResult(false, msg) },
+                    )
+                },
+                onCreateGoal = { title, category, dueDateIso, onResult ->
+                    viewModel.saveGoal(
+                        title = title,
+                        category = category,
+                        dueDateIso = dueDateIso,
+                        whyNote = "",
+                    ) { ok, _, msg ->
+                        onResult(ok, msg)
+                    }
+                },
+                onCreateJournal = { title, body, onResult ->
+                    viewModel.saveJournalEntry(
+                        mood = "Grounded",
+                        promptText = title,
+                        content = body,
+                        gratitudeNote = "",
+                        onResult = onResult,
+                    )
+                },
+                onOpenJournalScreen = { navController.navigate(JournalRoute) },
+            )
+        }
         }
     }
 }

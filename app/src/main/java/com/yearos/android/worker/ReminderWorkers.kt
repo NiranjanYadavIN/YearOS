@@ -154,7 +154,18 @@ object YearOsNotificationHelper {
             builder.addAction(0, actionLabel, actionPendingIntent)
         }
 
-        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        } catch (_: SecurityException) {
+            // Ignored if notification permission is revoked asynchronously.
+        }
     }
 
     fun sendTestNotification(context: Context): Boolean {
@@ -313,20 +324,24 @@ class FocusTimerWorker(
         val targetEndMs = inputData.getLong(KEY_TARGET_END_MS, 0L)
             .let { if (it > 0L) it else System.currentTimeMillis() }
 
-        if (sessionId.isNotBlank()) {
-            val repository = (applicationContext as? YearOsApplication)?.repository ?: YearOsRepository(
-                YearOsDatabase.getInstance(applicationContext),
-                UserPreferencesRepository(applicationContext),
-                applicationContext,
-            )
-            repository.completeFocusTimerSession(
-                sessionId = sessionId,
-                taskTitle = taskTitle,
-                durationMinutes = minutes,
-                modeLabel = modeLabel,
-                totalSeconds = totalSeconds,
-                completedAtEpochMillis = targetEndMs,
-            )
+        if (sessionId.isBlank()) {
+            return Result.success()
+        }
+        val repository = (applicationContext as? YearOsApplication)?.repository ?: YearOsRepository(
+            YearOsDatabase.getInstance(applicationContext),
+            UserPreferencesRepository(applicationContext),
+            applicationContext,
+        )
+        val claimed = repository.completeFocusTimerSession(
+            sessionId = sessionId,
+            taskTitle = taskTitle,
+            durationMinutes = minutes,
+            modeLabel = modeLabel,
+            totalSeconds = totalSeconds,
+            completedAtEpochMillis = targetEndMs,
+        )
+        if (!claimed) {
+            return Result.success()
         }
 
         val isBreak = modeLabel.equals("Break", ignoreCase = true)

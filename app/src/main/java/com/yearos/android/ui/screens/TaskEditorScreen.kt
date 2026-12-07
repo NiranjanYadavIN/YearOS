@@ -2,6 +2,7 @@ package com.yearos.android.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -49,6 +50,8 @@ import com.yearos.android.ui.components.YearOsCard
 import com.yearos.android.ui.components.YearOsConfirmationDialog
 import com.yearos.android.ui.components.YearOsContextualHeader
 import com.yearos.android.ui.components.YearOsDatePickerDialog
+import com.yearos.android.ui.components.YearOsEmptyState
+import com.yearos.android.ui.components.YearOsGoalSelectorField
 import com.yearos.android.ui.components.YearOsPillChip
 import com.yearos.android.ui.components.YearOsPrimaryButton
 import com.yearos.android.ui.components.YearOsTimePickerDialog
@@ -66,6 +69,7 @@ fun TaskEditorScreen(
     onBack: () -> Unit,
     onToggleTheme: () -> Unit,
     onSaveTask: (DailyTaskEntity) -> Unit,
+    onSaveTaskWithResult: ((DailyTaskEntity, (Boolean, String?) -> Unit) -> Unit)? = null,
     onDeleteTask: (Long) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
@@ -84,6 +88,7 @@ fun TaskEditorScreen(
     var recurrence by rememberSaveable(key) { mutableStateOf(existing?.recurrence ?: "None") }
     var linkedGoalId by rememberSaveable(key) { mutableStateOf(existing?.linkedGoalId) }
     var notes by rememberSaveable(key) { mutableStateOf(existing?.notes.orEmpty()) }
+    var isSaving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
@@ -134,6 +139,25 @@ fun TaskEditorScreen(
                 }
             } else null,
         )
+
+        if ((taskId ?: 0L) > 0L && existing == null && !state.isLoading) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .fillMaxSize()
+                    .padding(YearOsSpacing.PageMargin),
+                contentAlignment = Alignment.Center,
+            ) {
+                YearOsEmptyState(
+                    icon = Icons.Rounded.Schedule,
+                    title = "Task not found",
+                    message = "This task may have been deleted or removed.",
+                    actionLabel = "Go back",
+                    onAction = onBack,
+                )
+            }
+            return
+        }
 
         Column(
             modifier = Modifier
@@ -266,6 +290,30 @@ fun TaskEditorScreen(
                             .testTag("task_editor_duration_input"),
                     )
                 }
+                val overlappingTask = remember(state.tasks, existing?.id, dateIso, startTime, durationText) {
+                    val normDate = CalendarEngine.normalizeDateInput(dateIso)
+                    val normStart = CalendarEngine.normalizeTimeInput(startTime)
+                    val mins = durationText.toIntOrNull()
+                    if (normDate == null || normStart == null || mins == null || mins <= 0) {
+                        null
+                    } else {
+                        state.tasks.firstOrNull { other ->
+                            other.id != (existing?.id ?: 0L) &&
+                                other.startTime.isNotBlank() &&
+                                CalendarEngine.isTaskScheduledForDate(other, normDate) &&
+                                CalendarEngine.doTimeBlocksOverlap(normStart, mins, other.startTime, other.durationMinutes)
+                        }
+                    }
+                }
+                if (overlappingTask != null) {
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
+                    Text(
+                        text = "Overlaps with \"${overlappingTask.title}\" (${overlappingTask.startTime} · ${overlappingTask.durationMinutes}m).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.warning,
+                        modifier = Modifier.testTag("task_overlap_warning"),
+                    )
+                }
                 Spacer(modifier = Modifier.height(YearOsSpacing.Md))
                 Text(
                     text = "Repeat",
@@ -292,36 +340,18 @@ fun TaskEditorScreen(
             }
 
             YearOsCard {
-                Text(
-                    text = "Link to goal (optional)",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                    verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                ) {
-                    YearOsPillChip(
-                        label = "None",
-                        selected = linkedGoalId == null,
-                        onClick = {
-                            linkedGoalId = null
+                if (state.allGoals.isNotEmpty()) {
+                    YearOsGoalSelectorField(
+                        goals = state.allGoals,
+                        selectedGoalId = linkedGoalId,
+                        onSelectGoal = {
+                            linkedGoalId = it
                             hasUserEdited = true
                         },
+                        label = "Link to goal (optional)",
                     )
-                    state.goals.forEach { goal ->
-                        YearOsPillChip(
-                            label = goal.title,
-                            selected = linkedGoalId == goal.id,
-                            onClick = {
-                                linkedGoalId = goal.id
-                                hasUserEdited = true
-                            },
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Md))
                 }
-                Spacer(modifier = Modifier.height(YearOsSpacing.Md))
                 OutlinedTextField(
                     value = notes,
                     onValueChange = {
@@ -344,7 +374,12 @@ fun TaskEditorScreen(
             }
 
             YearOsPrimaryButton(
-                text = if (existing == null) "Save to timeline" else "Update task",
+                text = when {
+                    isSaving -> "Saving..."
+                    existing == null -> "Save to timeline"
+                    else -> "Update task"
+                },
+                enabled = !isSaving,
                 onClick = {
                     val normalizedDate = CalendarEngine.normalizeDateInput(dateIso)
                     val normalizedStart =
@@ -359,21 +394,31 @@ fun TaskEditorScreen(
                         else -> {
                             dateIso = normalizedDate
                             startTime = normalizedStart
-                            onSaveTask(
-                                DailyTaskEntity(
-                                    id = existing?.id ?: 0L,
-                                    title = title.trim(),
-                                    dateIso = normalizedDate,
-                                    startTime = normalizedStart,
-                                    durationMinutes = mins,
-                                    isTopPriority = isTopPriority,
-                                    isCompleted = existing?.isCompleted ?: false,
-                                    recurrence = recurrence,
-                                    linkedGoalId = linkedGoalId,
-                                    notes = notes.trim(),
-                                    createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis(),
-                                ),
+                            val entity = DailyTaskEntity(
+                                id = existing?.id ?: 0L,
+                                title = title.trim(),
+                                dateIso = normalizedDate,
+                                startTime = normalizedStart,
+                                durationMinutes = mins,
+                                isTopPriority = isTopPriority,
+                                isCompleted = existing?.isCompleted ?: false,
+                                recurrence = recurrence,
+                                linkedGoalId = linkedGoalId,
+                                notes = notes.trim(),
+                                createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis(),
                             )
+                            val withResult = onSaveTaskWithResult
+                            if (withResult != null) {
+                                isSaving = true
+                                withResult(entity) { ok, msg ->
+                                    isSaving = false
+                                    if (!ok) {
+                                        errorMessage = msg ?: "Unable to save task."
+                                    }
+                                }
+                            } else {
+                                onSaveTask(entity)
+                            }
                         }
                     }
                 },

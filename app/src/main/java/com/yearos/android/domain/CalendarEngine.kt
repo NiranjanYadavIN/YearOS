@@ -282,17 +282,59 @@ object CalendarEngine {
         }
     }
 
+    fun parseTimeMinutesOfDay(hhmm: String): Int? {
+        val normalized = normalizeTimeInput(hhmm) ?: return null
+        val parts = normalized.split(":")
+        val hour = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val minute = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        return hour * 60 + minute
+    }
+
+    fun currentMinutesOfDay(cal: Calendar = nowCalendar()): Int =
+        cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+
+    fun isTaskBlockActiveNow(
+        startTime: String,
+        durationMinutes: Int,
+        nowMinutes: Int = currentMinutesOfDay(),
+        isPreviousDayTask: Boolean = false,
+    ): Boolean {
+        val start = parseTimeMinutesOfDay(startTime) ?: return false
+        val end = start + durationMinutes.coerceAtLeast(15)
+        return if (isPreviousDayTask) {
+            end > 1440 && nowMinutes in 0 until (end - 1440)
+        } else {
+            nowMinutes in start until end
+        }
+    }
+
+    fun doTimeBlocksOverlap(
+        startTimeA: String,
+        durationMinutesA: Int,
+        startTimeB: String,
+        durationMinutesB: Int,
+    ): Boolean {
+        val startA = parseTimeMinutesOfDay(startTimeA) ?: return false
+        val startB = parseTimeMinutesOfDay(startTimeB) ?: return false
+        val endA = startA + durationMinutesA.coerceAtLeast(15)
+        val endB = startB + durationMinutesB.coerceAtLeast(15)
+        return startA < endB && startB < endA
+    }
+
     fun availableYears(
         goalYears: List<Int>,
         focusDates: List<String>,
         habitDates: List<String>,
         journalDates: List<String>,
+        taskDates: List<String> = emptyList(),
+        milestoneDates: List<String> = emptyList(),
+        dayNoteDates: List<String> = emptyList(),
     ): List<Int> {
         val current = currentYear()
         val years = mutableSetOf(current, current - 1)
         years.addAll(goalYears.filter { it in 2000..2100 })
-        (focusDates + habitDates + journalDates).forEach { iso ->
-            iso.take(4).toIntOrNull()?.let { years.add(it) }
+        (focusDates + habitDates + journalDates + taskDates + milestoneDates + dayNoteDates).forEach { iso ->
+            iso.take(4).toIntOrNull()?.takeIf { it in 2000..2100 }?.let { years.add(it) }
         }
         return years.sorted()
     }

@@ -6,13 +6,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.Icon
@@ -48,6 +49,9 @@ import com.yearos.android.domain.CalendarEngine
 import com.yearos.android.ui.components.YearOsCard
 import com.yearos.android.ui.components.YearOsConfirmationDialog
 import com.yearos.android.ui.components.YearOsContextualHeader
+import com.yearos.android.ui.components.YearOsDatePickerDialog
+import com.yearos.android.ui.components.YearOsEmptyState
+import com.yearos.android.ui.components.YearOsGoalSelectorField
 import com.yearos.android.ui.components.YearOsPillChip
 import com.yearos.android.ui.components.YearOsPrimaryButton
 import com.yearos.android.ui.components.YearOsTimePickerDialog
@@ -60,18 +64,20 @@ import com.yearos.android.ui.viewmodel.YearOsMainState
 @Composable
 fun HabitEditorScreen(
     habitId: Long?,
+    initialGoalId: Long? = null,
     state: YearOsMainState,
     onBack: () -> Unit,
     onToggleTheme: () -> Unit,
     onSaveHabit: (HabitEntity) -> Unit,
+    onSaveHabitWithResult: ((HabitEntity, (Boolean, String?) -> Unit) -> Unit)? = null,
     onDeleteHabit: (Long) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
-    val existing = remember(state.habits, habitId) {
-        if (habitId != null && habitId > 0L) state.habits.firstOrNull { it.id == habitId } else null
+    val existing = remember(state.allHabits, habitId) {
+        if (habitId != null && habitId > 0L) state.allHabits.firstOrNull { it.id == habitId } else null
     }
 
-    val key = habitId ?: 0L
+    val key = "${habitId ?: 0L}_${initialGoalId ?: 0L}"
     var hydratedHabitId by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     var hasUserEdited by rememberSaveable(key) { mutableStateOf(false) }
     var title by rememberSaveable(key) { mutableStateOf(existing?.title.orEmpty()) }
@@ -81,11 +87,21 @@ fun HabitEditorScreen(
     val selectedDays = remember(daysMaskDraft) {
         daysMaskDraft.split(",").mapNotNull { it.trim().toIntOrNull() }.toSet()
     }
-    var linkedGoalId by rememberSaveable(key) { mutableStateOf(existing?.linkedGoalId) }
+    var linkedGoalId by rememberSaveable(key) { mutableStateOf(existing?.linkedGoalId ?: initialGoalId) }
+    var startDateIso by rememberSaveable(key) {
+        mutableStateOf(
+            existing?.startDateIso?.takeIf { it.isNotBlank() }
+                ?: existing?.createdAtMillis?.takeIf { it > 0L }?.let { CalendarEngine.millisToIso(it) }
+                ?: state.todayIso,
+        )
+    }
     var restDayProtection by rememberSaveable(key) { mutableStateOf(existing?.restDayProtection ?: true) }
+    var isActive by rememberSaveable(key) { mutableStateOf(existing?.isActive ?: true) }
+    var isSaving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
+    var showStartDatePicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(existing?.id) {
         if (existing != null && hydratedHabitId != existing.id && !hasUserEdited) {
@@ -94,7 +110,11 @@ fun HabitEditorScreen(
             reminderTime = existing.reminderTime
             daysMaskDraft = existing.daysMask
             linkedGoalId = existing.linkedGoalId
+            startDateIso = existing.startDateIso.takeIf { it.isNotBlank() }
+                ?: existing.createdAtMillis.takeIf { it > 0L }?.let { CalendarEngine.millisToIso(it) }
+                ?: state.todayIso
             restDayProtection = existing.restDayProtection
+            isActive = existing.isActive
             hydratedHabitId = existing.id
         }
     }
@@ -131,6 +151,25 @@ fun HabitEditorScreen(
                 }
             } else null,
         )
+
+        if ((habitId ?: 0L) > 0L && existing == null && !state.isLoading) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .fillMaxSize()
+                    .padding(YearOsSpacing.PageMargin),
+                contentAlignment = Alignment.Center,
+            ) {
+                YearOsEmptyState(
+                    icon = Icons.Rounded.Schedule,
+                    title = "Habit not found",
+                    message = "This habit may have been deleted or removed.",
+                    actionLabel = "Go back",
+                    onAction = onBack,
+                )
+            }
+            return
+        }
 
         Column(
             modifier = Modifier
@@ -213,7 +252,7 @@ fun HabitEditorScreen(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(YearOsRadius.Full))
                                 .background(
                                     if (active) MaterialTheme.colorScheme.primary
@@ -267,39 +306,49 @@ fun HabitEditorScreen(
                         .fillMaxWidth()
                         .testTag("habit_reminder_time_input"),
                 )
+                Spacer(modifier = Modifier.height(YearOsSpacing.Md))
+                OutlinedTextField(
+                    value = startDateIso,
+                    onValueChange = {
+                        startDateIso = it
+                        hasUserEdited = true
+                        errorMessage = null
+                    },
+                    label = { Text("Start date (YYYY-MM-DD)") },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showStartDatePicker = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("habit_start_date_picker"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CalendarToday,
+                                contentDescription = "Pick start date",
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(YearOsRadius.Md),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("habit_start_date_input"),
+                )
             }
 
             YearOsCard {
-                Text(
-                    text = "Link to annual goal (optional)",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                    verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                ) {
-                    YearOsPillChip(
-                        label = "None",
-                        selected = linkedGoalId == null,
-                        onClick = {
-                            linkedGoalId = null
+                if (state.allGoals.isNotEmpty()) {
+                    YearOsGoalSelectorField(
+                        goals = state.allGoals,
+                        selectedGoalId = linkedGoalId,
+                        onSelectGoal = {
+                            linkedGoalId = it
                             hasUserEdited = true
                         },
+                        label = "Link to annual goal (optional)",
                     )
-                    state.goals.forEach { goal ->
-                        YearOsPillChip(
-                            label = goal.title,
-                            selected = linkedGoalId == goal.id,
-                            onClick = {
-                                linkedGoalId = goal.id
-                                hasUserEdited = true
-                            },
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Md))
                 }
-                Spacer(modifier = Modifier.height(YearOsSpacing.Md))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -326,6 +375,35 @@ fun HabitEditorScreen(
                         modifier = Modifier.testTag("habit_rest_protection_switch"),
                     )
                 }
+                if (existing != null) {
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Md))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Habit active",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Paused habits won't count against streaks or reminders.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = isActive,
+                            onCheckedChange = {
+                                isActive = it
+                                hasUserEdited = true
+                            },
+                            modifier = Modifier.testTag("habit_active_switch"),
+                        )
+                    }
+                }
             }
 
             if (errorMessage != null) {
@@ -337,28 +415,47 @@ fun HabitEditorScreen(
             }
 
             YearOsPrimaryButton(
-                text = if (existing == null) "Save habit" else "Update habit",
+                text = when {
+                    isSaving -> "Saving..."
+                    existing == null -> "Save habit"
+                    else -> "Update habit"
+                },
+                enabled = !isSaving,
                 onClick = {
                     val normalizedTime = CalendarEngine.normalizeTimeInput(reminderTime)
+                    val normalizedStart = CalendarEngine.normalizeDateInput(startDateIso)
                     when {
                         title.isBlank() -> errorMessage = "Enter a habit name."
                         normalizedTime == null -> errorMessage = "Enter time as HH:mm (for example 07:30)."
+                        normalizedStart == null -> errorMessage = "Enter start date as YYYY-MM-DD."
                         selectedDays.isEmpty() -> errorMessage = "Select at least one day of the week."
                         else -> {
                             reminderTime = normalizedTime
-                            onSaveHabit(
-                                HabitEntity(
-                                    id = existing?.id ?: 0L,
-                                    title = title.trim(),
-                                    timeOfDay = timeOfDay,
-                                    reminderTime = normalizedTime,
-                                    daysMask = selectedDays.sorted().joinToString(","),
-                                    linkedGoalId = linkedGoalId,
-                                    restDayProtection = restDayProtection,
-                                    isActive = true,
-                                    createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis(),
-                                ),
+                            startDateIso = normalizedStart
+                            val entity = HabitEntity(
+                                id = existing?.id ?: 0L,
+                                title = title.trim(),
+                                timeOfDay = timeOfDay,
+                                reminderTime = normalizedTime,
+                                daysMask = selectedDays.sorted().joinToString(","),
+                                linkedGoalId = linkedGoalId,
+                                restDayProtection = restDayProtection,
+                                isActive = isActive,
+                                createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis(),
+                                startDateIso = normalizedStart,
                             )
+                            val withResult = onSaveHabitWithResult
+                            if (withResult != null) {
+                                isSaving = true
+                                withResult(entity) { ok, msg ->
+                                    isSaving = false
+                                    if (!ok) {
+                                        errorMessage = msg ?: "Unable to save habit."
+                                    }
+                                }
+                            } else {
+                                onSaveHabit(entity)
+                            }
                         }
                     }
                 },
@@ -379,6 +476,19 @@ fun HabitEditorScreen(
                 showTimePicker = false
             },
             onDismiss = { showTimePicker = false },
+        )
+    }
+
+    if (showStartDatePicker) {
+        YearOsDatePickerDialog(
+            initialDateIso = startDateIso,
+            onDateSelected = { pickedIso ->
+                startDateIso = pickedIso
+                hasUserEdited = true
+                errorMessage = null
+                showStartDatePicker = false
+            },
+            onDismiss = { showStartDatePicker = false },
         )
     }
 

@@ -33,6 +33,7 @@ data class UserPreferencesSnapshot(
     val lastBackupAtMillis: Long = 0L,
     val comebackSoftRampUntilIso: String = "",
     val notificationPromptShown: Boolean = false,
+    val coachMarksCompleted: Boolean = false,
 )
 
 data class FocusTimerPersistedState(
@@ -43,6 +44,20 @@ data class FocusTimerPersistedState(
     val targetEndEpochMillis: Long = 0L,
     val activeTaskTitle: String = "",
     val sessionId: String = "",
+)
+
+data class JournalDraftState(
+    val mood: String = "Grounded",
+    val promptIndex: Int = 0,
+    val content: String = "",
+    val gratitude: String = "",
+)
+
+data class FutureCapsuleDraftState(
+    val title: String = "",
+    val letterBody: String = "",
+    val promise: String = "",
+    val unlockDateIso: String = "",
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -62,6 +77,7 @@ class UserPreferencesRepository(private val context: Context) {
         val LAST_BACKUP_AT_MILLIS = longPreferencesKey("last_backup_at_millis")
         val COMEBACK_SOFT_RAMP_UNTIL_ISO = stringPreferencesKey("comeback_soft_ramp_until_iso")
         val NOTIFICATION_PROMPT_SHOWN = booleanPreferencesKey("notification_prompt_shown")
+        val COACH_MARKS_COMPLETED = booleanPreferencesKey("coach_marks_completed")
 
         // Focus timer persistence
         val TIMER_MODE = stringPreferencesKey("timer_mode")
@@ -72,6 +88,20 @@ class UserPreferencesRepository(private val context: Context) {
         val TIMER_TASK_TITLE = stringPreferencesKey("timer_task_title")
         val TIMER_SESSION_ID = stringPreferencesKey("timer_session_id")
         val LAST_COMPLETED_TIMER_SESSION_ID = stringPreferencesKey("last_completed_timer_session_id")
+
+        // Durable local drafts
+        val JOURNAL_DRAFT_MOOD = stringPreferencesKey("journal_draft_mood")
+        val JOURNAL_DRAFT_PROMPT_IDX = intPreferencesKey("journal_draft_prompt_idx")
+        val JOURNAL_DRAFT_CONTENT = stringPreferencesKey("journal_draft_content")
+        val JOURNAL_DRAFT_GRATITUDE = stringPreferencesKey("journal_draft_gratitude")
+
+        val CAPSULE_DRAFT_TITLE = stringPreferencesKey("capsule_draft_title")
+        val CAPSULE_DRAFT_BODY = stringPreferencesKey("capsule_draft_body")
+        val CAPSULE_DRAFT_PROMISE = stringPreferencesKey("capsule_draft_promise")
+        val CAPSULE_DRAFT_UNLOCK_DATE = stringPreferencesKey("capsule_draft_unlock_date")
+
+        val RESET_DRAFTS_JSON = stringPreferencesKey("reset_drafts_json")
+        val PLANNER_NOTES_JSON = stringPreferencesKey("planner_notes_json")
     }
 
     val preferencesFlow: Flow<UserPreferencesSnapshot> = context.dataStore.data.map { prefs ->
@@ -90,6 +120,7 @@ class UserPreferencesRepository(private val context: Context) {
             lastBackupAtMillis = prefs[Keys.LAST_BACKUP_AT_MILLIS] ?: 0L,
             comebackSoftRampUntilIso = prefs[Keys.COMEBACK_SOFT_RAMP_UNTIL_ISO].orEmpty(),
             notificationPromptShown = prefs[Keys.NOTIFICATION_PROMPT_SHOWN] ?: false,
+            coachMarksCompleted = prefs[Keys.COACH_MARKS_COMPLETED] ?: false,
         )
     }
 
@@ -103,6 +134,32 @@ class UserPreferencesRepository(private val context: Context) {
             activeTaskTitle = prefs[Keys.TIMER_TASK_TITLE].orEmpty(),
             sessionId = prefs[Keys.TIMER_SESSION_ID].orEmpty(),
         )
+    }
+
+    val journalDraftFlow: Flow<JournalDraftState> = context.dataStore.data.map { prefs ->
+        JournalDraftState(
+            mood = prefs[Keys.JOURNAL_DRAFT_MOOD] ?: "Grounded",
+            promptIndex = prefs[Keys.JOURNAL_DRAFT_PROMPT_IDX] ?: 0,
+            content = prefs[Keys.JOURNAL_DRAFT_CONTENT].orEmpty(),
+            gratitude = prefs[Keys.JOURNAL_DRAFT_GRATITUDE].orEmpty(),
+        )
+    }
+
+    val capsuleDraftFlow: Flow<FutureCapsuleDraftState> = context.dataStore.data.map { prefs ->
+        FutureCapsuleDraftState(
+            title = prefs[Keys.CAPSULE_DRAFT_TITLE].orEmpty(),
+            letterBody = prefs[Keys.CAPSULE_DRAFT_BODY].orEmpty(),
+            promise = prefs[Keys.CAPSULE_DRAFT_PROMISE].orEmpty(),
+            unlockDateIso = prefs[Keys.CAPSULE_DRAFT_UNLOCK_DATE].orEmpty(),
+        )
+    }
+
+    val resetDraftsJsonFlow: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[Keys.RESET_DRAFTS_JSON].orEmpty()
+    }
+
+    val plannerNotesJsonFlow: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[Keys.PLANNER_NOTES_JSON].orEmpty()
     }
 
     suspend fun getPreferencesOnce(): UserPreferencesSnapshot = preferencesFlow.first()
@@ -170,6 +227,60 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun setCoachMarksCompleted(completed: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.COACH_MARKS_COMPLETED] = completed
+        }
+    }
+
+    suspend fun saveJournalDraft(draft: JournalDraftState) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.JOURNAL_DRAFT_MOOD] = draft.mood
+            prefs[Keys.JOURNAL_DRAFT_PROMPT_IDX] = draft.promptIndex
+            prefs[Keys.JOURNAL_DRAFT_CONTENT] = draft.content
+            prefs[Keys.JOURNAL_DRAFT_GRATITUDE] = draft.gratitude
+        }
+    }
+
+    suspend fun clearJournalDraft() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.JOURNAL_DRAFT_MOOD)
+            prefs.remove(Keys.JOURNAL_DRAFT_PROMPT_IDX)
+            prefs.remove(Keys.JOURNAL_DRAFT_CONTENT)
+            prefs.remove(Keys.JOURNAL_DRAFT_GRATITUDE)
+        }
+    }
+
+    suspend fun saveCapsuleDraft(draft: FutureCapsuleDraftState) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CAPSULE_DRAFT_TITLE] = draft.title
+            prefs[Keys.CAPSULE_DRAFT_BODY] = draft.letterBody
+            prefs[Keys.CAPSULE_DRAFT_PROMISE] = draft.promise
+            prefs[Keys.CAPSULE_DRAFT_UNLOCK_DATE] = draft.unlockDateIso
+        }
+    }
+
+    suspend fun clearCapsuleDraft() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.CAPSULE_DRAFT_TITLE)
+            prefs.remove(Keys.CAPSULE_DRAFT_BODY)
+            prefs.remove(Keys.CAPSULE_DRAFT_PROMISE)
+            prefs.remove(Keys.CAPSULE_DRAFT_UNLOCK_DATE)
+        }
+    }
+
+    suspend fun saveResetDraftsJson(jsonString: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.RESET_DRAFTS_JSON] = jsonString
+        }
+    }
+
+    suspend fun savePlannerNotesJson(jsonString: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PLANNER_NOTES_JSON] = jsonString
+        }
+    }
+
     suspend fun saveFocusTimerState(state: FocusTimerPersistedState) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TIMER_MODE] = state.modeLabel
@@ -191,7 +302,10 @@ class UserPreferencesRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             val lastClaimed = prefs[Keys.LAST_COMPLETED_TIMER_SESSION_ID]
             val currentSessionId = prefs[Keys.TIMER_SESSION_ID].orEmpty()
-            if (lastClaimed != sessionId && (currentSessionId == sessionId || currentSessionId.isEmpty())) {
+            val isRunning = prefs[Keys.TIMER_RUNNING] ?: false
+            val matchesActive = currentSessionId == sessionId
+            val matchesLegacyRunning = currentSessionId.isEmpty() && isRunning && sessionId.startsWith("legacy_")
+            if (lastClaimed != sessionId && (matchesActive || matchesLegacyRunning)) {
                 prefs[Keys.LAST_COMPLETED_TIMER_SESSION_ID] = sessionId
                 prefs[Keys.TIMER_RUNNING] = false
                 prefs[Keys.TIMER_REMAINING_SEC] = resetToTotalSeconds
@@ -219,6 +333,7 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.LAST_BACKUP_AT_MILLIS] = snapshot.lastBackupAtMillis
             prefs[Keys.COMEBACK_SOFT_RAMP_UNTIL_ISO] = snapshot.comebackSoftRampUntilIso
             prefs[Keys.NOTIFICATION_PROMPT_SHOWN] = snapshot.notificationPromptShown
+            prefs[Keys.COACH_MARKS_COMPLETED] = snapshot.coachMarksCompleted
         }
     }
 

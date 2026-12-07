@@ -23,8 +23,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         QuarterlyResetEntity::class,
         DayNoteEntity::class,
     ],
-    version = 2,
-    exportSchema = false,
+    version = 3,
+    exportSchema = true,
 )
 abstract class YearOsDatabase : RoomDatabase() {
     abstract fun dao(): YearOsDao
@@ -62,6 +62,14 @@ abstract class YearOsDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `habits` ADD COLUMN `startDateIso` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `focus_sessions` ADD COLUMN `sessionId` TEXT")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_focus_sessions_sessionId` ON `focus_sessions` (`sessionId`)")
+            }
+        }
+
         fun getInstance(context: Context): YearOsDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -69,7 +77,7 @@ abstract class YearOsDatabase : RoomDatabase() {
                     YearOsDatabase::class.java,
                     "yearos.db",
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
@@ -321,7 +322,7 @@ class YearOsRobolectricTest {
         helper.writableDatabase.close()
 
         val migratedDb = Room.databaseBuilder(context, YearOsDatabase::class.java, dbName)
-            .addMigrations(YearOsDatabase.MIGRATION_1_2)
+            .addMigrations(YearOsDatabase.MIGRATION_1_2, YearOsDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         try {
@@ -558,12 +559,14 @@ class YearOsRobolectricTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("planner_quick_note_input").performScrollTo().performTextReplacement("Morning note + unsaved")
-        composeRule.onNodeWithTag("planner_rest_day_toggle").performScrollTo().performClick()
+        composeRule.onNodeWithTag("daily_planner_list").performScrollToKey("quick_notes")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("planner_quick_note_input").performTextReplacement("Morning note + unsaved")
+        composeRule.onNodeWithTag("planner_rest_day_toggle").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("planner_quick_note_input").assertTextContains("Morning note + unsaved")
 
-        composeRule.onNodeWithTag("planner_next_day").performScrollTo().performClick()
+        composeRule.onNodeWithTag("planner_next_day").performClick()
         composeRule.onNodeWithTag("planner_add_task_button").performClick()
         composeRule.waitForIdle()
         assertEquals("2027-03-11", capturedInitialDate)
@@ -598,7 +601,9 @@ class YearOsRobolectricTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("goals_filter_archived").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("goal_row_88").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("goals_list").performScrollToKey("goal_88")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("goal_row_88").assertIsDisplayed()
     }
 
     @Test

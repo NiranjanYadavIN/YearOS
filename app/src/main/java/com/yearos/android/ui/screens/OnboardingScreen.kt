@@ -53,7 +53,17 @@ import com.yearos.android.ui.theme.YearOsSpacing
 fun OnboardingScreen(
     onToggleTheme: () -> Unit,
     onComplete: (userName: String, priorities: List<String>, firstGoal: String, firstHabit: String) -> Unit,
+    onCompleteWithResult: (
+        (
+            userName: String,
+            priorities: List<String>,
+            firstGoal: String,
+            firstHabit: String,
+            onResult: (Boolean, String?) -> Unit,
+        ) -> Unit
+    )? = null,
     onSkip: () -> Unit,
+    onSkipWithResult: (((Boolean, String?) -> Unit) -> Unit)? = null,
 ) {
     val ext = LocalYearOsColors.current
     val currentYear = remember { CalendarEngine.currentYear() }
@@ -68,10 +78,14 @@ fun OnboardingScreen(
     )
 
     var userName by rememberSaveable { mutableStateOf("") }
-    val selectedPriorities = remember { mutableStateListOf("Health & Endurance", "Career Craft") }
+    var selectedPrioritiesCsv by rememberSaveable { mutableStateOf("") }
+    val selectedPriorities = remember(selectedPrioritiesCsv) {
+        selectedPrioritiesCsv.split("|").map { it.trim() }.filter { it.isNotBlank() }
+    }
     var firstGoal by rememberSaveable { mutableStateOf("") }
     var firstHabit by rememberSaveable { mutableStateOf("") }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var validationError by rememberSaveable { mutableStateOf<String?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -119,7 +133,19 @@ fun OnboardingScreen(
                     ) {
                         YearOsThemeToggleButton(isDark = ext.isDark, onToggle = onToggleTheme)
                         TextButton(
-                            onClick = onSkip,
+                            enabled = !isSubmitting,
+                            onClick = {
+                                val withResult = onSkipWithResult
+                                if (withResult != null) {
+                                    isSubmitting = true
+                                    withResult { ok, msg ->
+                                        isSubmitting = false
+                                        if (!ok) validationError = msg ?: "Unable to skip right now."
+                                    }
+                                } else {
+                                    onSkip()
+                                }
+                            },
                             modifier = Modifier.testTag("onboarding_skip_button"),
                         ) {
                             Text(
@@ -196,10 +222,15 @@ fun OnboardingScreen(
                                 label = priority,
                                 selected = isSelected,
                                 onClick = {
+                                    if (isSubmitting) return@YearOsPillChip
+                                    val updated = selectedPriorities.toMutableList()
                                     if (isSelected) {
-                                        selectedPriorities.remove(priority)
-                                    } else if (selectedPriorities.size < 3) {
-                                        selectedPriorities.add(priority)
+                                        updated.remove(priority)
+                                        selectedPrioritiesCsv = updated.joinToString("|")
+                                        validationError = null
+                                    } else if (updated.size < 3) {
+                                        updated.add(priority)
+                                        selectedPrioritiesCsv = updated.joinToString("|")
                                         validationError = null
                                     } else {
                                         validationError = "You can pick up to 3 core focus areas."
@@ -264,16 +295,34 @@ fun OnboardingScreen(
             }
 
             YearOsPrimaryButton(
-                text = "Begin $currentYear in YearOS",
+                text = if (isSubmitting) "Setting up..." else "Begin $currentYear in YearOS",
                 icon = Icons.AutoMirrored.Rounded.ArrowForward,
                 useAccentContainer = true,
+                enabled = !isSubmitting,
                 onClick = {
-                    onComplete(
-                        userName,
-                        selectedPriorities.toList(),
-                        firstGoal,
-                        firstHabit,
-                    )
+                    val trimmedName = userName.trim()
+                    val trimmedGoal = firstGoal.trim()
+                    val trimmedHabit = firstHabit.trim()
+                    val withResult = onCompleteWithResult
+                    if (withResult != null) {
+                        isSubmitting = true
+                        withResult(
+                            trimmedName,
+                            selectedPriorities,
+                            trimmedGoal,
+                            trimmedHabit,
+                        ) { ok, msg ->
+                            isSubmitting = false
+                            if (!ok) validationError = msg ?: "Unable to finish setup."
+                        }
+                    } else {
+                        onComplete(
+                            trimmedName,
+                            selectedPriorities,
+                            trimmedGoal,
+                            trimmedHabit,
+                        )
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()

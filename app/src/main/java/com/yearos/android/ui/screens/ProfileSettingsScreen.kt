@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -42,9 +44,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +73,7 @@ fun ProfileSettingsScreen(
     onToggleTheme: () -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onUpdateProfile: (String, List<String>) -> Unit,
+    onUpdateProfileWithResult: ((String, List<String>, (Boolean, String?) -> Unit) -> Unit)? = null,
     onOpenJournal: () -> Unit,
     onOpenVisionBoard: () -> Unit,
     onOpenFutureSelf: () -> Unit,
@@ -79,6 +82,7 @@ fun ProfileSettingsScreen(
     onOpenYearWrapped: (Int) -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenPrivacyData: () -> Unit,
+    onReplayCoachMarks: (() -> Unit)? = null,
 ) {
     val ext = LocalYearOsColors.current
     val name = state.preferences.userName.ifBlank { "YearOS Explorer" }
@@ -93,7 +97,7 @@ fun ProfileSettingsScreen(
         state.preferences.selectedPrioritiesCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }
     }
 
-    var showEditProfile by remember { mutableStateOf(false) }
+    var showEditProfile by rememberSaveable { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -267,6 +271,15 @@ fun ProfileSettingsScreen(
                         onClick = onOpenPrivacyData,
                         tag = "nav_privacy_data",
                     )
+                    if (onReplayCoachMarks != null) {
+                        HorizontalDivider(color = ext.subtleCardBorder, modifier = Modifier.padding(start = 48.dp))
+                        NavListRow(
+                            title = "Replay Quick Tour",
+                            icon = Icons.AutoMirrored.Rounded.HelpOutline,
+                            onClick = onReplayCoachMarks,
+                            tag = "nav_replay_tour",
+                        )
+                    }
                 }
             }
         }
@@ -281,20 +294,34 @@ fun ProfileSettingsScreen(
             "Deep Relationships",
             "Personal Growth",
         )
-        var draftName by remember(showEditProfile) { mutableStateOf(state.preferences.userName) }
-        val draftPriorities = remember(showEditProfile) {
-            mutableStateListOf<String>().apply { addAll(priorities.take(3)) }
+        var draftName by rememberSaveable(showEditProfile) { mutableStateOf(state.preferences.userName) }
+        var draftPrioritiesCsv by rememberSaveable(showEditProfile) {
+            mutableStateOf(priorities.take(3).joinToString("|"))
         }
+        val draftPriorities = remember(draftPrioritiesCsv) {
+            draftPrioritiesCsv.split("|").map { it.trim() }.filter { it.isNotBlank() }
+        }
+        var isSaving by remember { mutableStateOf(false) }
+        var errorMsg by rememberSaveable { mutableStateOf<String?>(null) }
+
         AlertDialog(
-            onDismissRequest = { showEditProfile = false },
+            onDismissRequest = { if (!isSaving) showEditProfile = false },
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("Personalize YearOS", style = MaterialTheme.typography.titleLarge) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Md)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Md),
+                ) {
                     OutlinedTextField(
                         value = draftName,
-                        onValueChange = { draftName = it },
-                        label = { Text("Display name") },
+                        onValueChange = {
+                            draftName = it
+                            errorMsg = null
+                        },
+                        label = { Text("Display name (optional)") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -325,31 +352,60 @@ fun ProfileSettingsScreen(
                                 label = priority,
                                 selected = isSelected,
                                 onClick = {
+                                    if (isSaving) return@YearOsPillChip
+                                    val updated = draftPriorities.toMutableList()
                                     if (isSelected) {
-                                        draftPriorities.remove(priority)
-                                    } else if (draftPriorities.size < 3) {
-                                        draftPriorities.add(priority)
+                                        updated.remove(priority)
+                                        draftPrioritiesCsv = updated.joinToString("|")
+                                    } else if (updated.size < 3) {
+                                        updated.add(priority)
+                                        draftPrioritiesCsv = updated.joinToString("|")
                                     }
                                 },
                                 modifier = Modifier.testTag("profile_priority_${priority.lowercase().replace(" ", "_")}"),
                             )
                         }
                     }
+                    if (!errorMsg.isNullOrBlank()) {
+                        Text(
+                            text = errorMsg!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showEditProfile = false }) { Text("Cancel") }
+                TextButton(
+                    enabled = !isSaving,
+                    onClick = { showEditProfile = false },
+                ) { Text("Cancel") }
             },
             confirmButton = {
                 Button(
+                    enabled = !isSaving,
                     onClick = {
-                        onUpdateProfile(draftName, draftPriorities.toList())
-                        showEditProfile = false
+                        val trimmed = draftName.trim()
+                        val withResult = onUpdateProfileWithResult
+                        if (withResult != null) {
+                            isSaving = true
+                            withResult(trimmed, draftPriorities) { ok, msg ->
+                                isSaving = false
+                                if (ok) {
+                                    showEditProfile = false
+                                } else {
+                                    errorMsg = msg ?: "Unable to save profile."
+                                }
+                            }
+                        } else {
+                            onUpdateProfile(trimmed, draftPriorities)
+                            showEditProfile = false
+                        }
                     },
                     shape = RoundedCornerShape(YearOsRadius.Full),
                     modifier = Modifier.testTag("profile_edit_save_button"),
                 ) {
-                    Text("Save")
+                    Text(if (isSaving) "Saving..." else "Save")
                 }
             },
         )
@@ -370,7 +426,7 @@ private fun NavListRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
+            .heightIn(min = 56.dp)
             .yearOsPressScale(interactionSource, pressedScale = 0.985f)
             .clip(RoundedCornerShape(YearOsRadius.Md))
             .clickable(
@@ -381,6 +437,7 @@ private fun NavListRow(
                     onClick()
                 },
             )
+            .padding(vertical = YearOsSpacing.Xs)
             .testTag(tag),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,

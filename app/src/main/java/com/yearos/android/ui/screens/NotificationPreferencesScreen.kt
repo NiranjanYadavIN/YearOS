@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -150,19 +151,21 @@ fun NotificationPreferencesScreen(
                     Text(
                         text = "Allow local notifications",
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
                     Text(
                         text = "Scheduled locally on this device.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
                     OutlinedButton(
                         onClick = { permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
                         shape = RoundedCornerShape(YearOsRadius.Full),
-                        modifier = Modifier.testTag("notif_grant_permission_button"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("notif_grant_permission_button"),
                     ) {
                         Text("Enable notification permission")
                     }
@@ -335,11 +338,17 @@ fun NotificationPreferencesScreen(
                 shape = RoundedCornerShape(YearOsRadius.Full),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("notif_test_button"),
             ) {
                 Text("Test notification sound & vibration", style = MaterialTheme.typography.labelLarge)
             }
+
+            Text(
+                text = "Reminders use Android WorkManager so battery stays protected; delivery timing may shift briefly under Doze mode.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 

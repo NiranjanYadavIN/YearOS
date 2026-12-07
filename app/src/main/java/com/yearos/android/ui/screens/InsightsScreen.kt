@@ -1,6 +1,7 @@
 package com.yearos.android.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,12 +32,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.yearos.android.domain.AnalyticsEngine
 import com.yearos.android.domain.CalendarEngine
@@ -57,7 +61,7 @@ fun InsightsScreen(
     onOpenYearWrapped: (Int) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
-    var isMonthly by remember { mutableStateOf(false) }
+    var isMonthly by rememberSaveable { mutableStateOf(false) }
 
     val summary = remember(
         isMonthly,
@@ -221,18 +225,23 @@ fun InsightsScreen(
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     summary.barValues.forEachIndexed { idx, (label, mins) ->
-                        val ratio = if (mins <= 0) 0.06f else (mins.toFloat() / maxMins.toFloat()).coerceIn(0.12f, 1f)
+                        val ratio = if (mins <= 0) 0.06f else (mins.toFloat() / maxMins.toFloat()).coerceIn(0.14f, 1f)
                         val isLast = idx == summary.barValues.lastIndex
                         val barColor = when {
                             mins == 0 -> MaterialTheme.colorScheme.surfaceContainerLow
                             isLast -> MaterialTheme.colorScheme.primary
-                            ratio >= 0.7f -> MaterialTheme.colorScheme.primaryContainer
-                            else -> MaterialTheme.colorScheme.surfaceContainer
+                            ratio >= 0.7f -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh
                         }
+                        val needsBorder = mins == 0 || (!isLast && ratio < 0.7f)
+                        val barShape = RoundedCornerShape(YearOsRadius.Xs)
                         Column(
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight(),
+                                .fillMaxHeight()
+                                .semantics {
+                                    contentDescription = "$label focus: $mins minutes"
+                                },
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Bottom,
                         ) {
@@ -246,8 +255,15 @@ fun InsightsScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .fillMaxHeight(ratio)
-                                        .clip(RoundedCornerShape(YearOsRadius.Xs))
-                                        .background(barColor),
+                                        .clip(barShape)
+                                        .background(barColor)
+                                        .let { mod ->
+                                            if (needsBorder) {
+                                                mod.border(1.dp, MaterialTheme.colorScheme.outline, barShape)
+                                            } else {
+                                                mod
+                                            }
+                                        },
                                 )
                             }
                             Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
@@ -274,7 +290,7 @@ fun InsightsScreen(
                 Text(
                     text = summary.observationText,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
 
@@ -310,21 +326,28 @@ fun InsightsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("${CalendarEngine.currentQuarterKey(state.todayIso)} goal pace", style = MaterialTheme.typography.titleMedium)
+                        val overdueSuffix = if (summary.overdueGoalsCount > 0) {
+                            " · ${summary.overdueGoalsCount} overdue"
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = "${summary.onTrackGoalsCount} of ${summary.activeGoalsCount} active goals on track",
+                            text = "${summary.onTrackGoalsCount} of ${summary.activeGoalsCount} active goals on track$overdueSuffix",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     val paceLabel = when {
                         summary.activeGoalsCount == 0 -> "No goals"
+                        summary.overdueGoalsCount > 0 -> "${summary.overdueGoalsCount} overdue"
                         summary.onTrackGoalsCount == summary.activeGoalsCount -> "On pace"
                         summary.onTrackGoalsCount == 0 -> "Needs focus"
                         else -> "Mixed pace"
                     }
                     val paceColor = when {
+                        summary.overdueGoalsCount > 0 -> MaterialTheme.colorScheme.error
                         summary.activeGoalsCount > 0 && summary.onTrackGoalsCount == summary.activeGoalsCount -> MaterialTheme.colorScheme.primary
                         summary.activeGoalsCount > 0 && summary.onTrackGoalsCount == 0 -> MaterialTheme.colorScheme.error
                         else -> MaterialTheme.colorScheme.onSurfaceVariant

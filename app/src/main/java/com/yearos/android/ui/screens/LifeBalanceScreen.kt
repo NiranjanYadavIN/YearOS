@@ -17,16 +17,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +49,7 @@ import com.yearos.android.ui.components.YearOsContextualHeader
 import com.yearos.android.ui.components.YearOsPrimaryButton
 import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.MonoLargeTextStyle
+import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
 import com.yearos.android.util.rememberYearOsHaptics
@@ -67,20 +72,36 @@ fun LifeBalanceScreen(
         mentalWellbeing: Int,
         recreation: Int,
     ) -> Unit,
+    onSaveCheckInWithResult: (
+        (
+            health: Int,
+            career: Int,
+            finances: Int,
+            relationships: Int,
+            personalGrowth: Int,
+            mentalWellbeing: Int,
+            recreation: Int,
+            onResult: (Boolean, String?) -> Unit,
+        ) -> Unit
+    )? = null,
 ) {
     val ext = LocalYearOsColors.current
     val latest = state.lifeBalanceEntries.firstOrNull()
 
-    var health by remember { mutableIntStateOf(latest?.health ?: 5) }
-    var career by remember { mutableIntStateOf(latest?.career ?: 5) }
-    var finances by remember { mutableIntStateOf(latest?.finances ?: 5) }
-    var relationships by remember { mutableIntStateOf(latest?.relationships ?: 5) }
-    var personalGrowth by remember { mutableIntStateOf(latest?.personalGrowth ?: 5) }
-    var mentalWellbeing by remember { mutableIntStateOf(latest?.mentalWellbeing ?: 5) }
-    var recreation by remember { mutableIntStateOf(latest?.recreation ?: 5) }
+    var hydratedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var hasUserEdited by rememberSaveable { mutableStateOf(false) }
+    var health by rememberSaveable { mutableIntStateOf(latest?.health ?: 5) }
+    var career by rememberSaveable { mutableIntStateOf(latest?.career ?: 5) }
+    var finances by rememberSaveable { mutableIntStateOf(latest?.finances ?: 5) }
+    var relationships by rememberSaveable { mutableIntStateOf(latest?.relationships ?: 5) }
+    var personalGrowth by rememberSaveable { mutableIntStateOf(latest?.personalGrowth ?: 5) }
+    var mentalWellbeing by rememberSaveable { mutableIntStateOf(latest?.mentalWellbeing ?: 5) }
+    var recreation by rememberSaveable { mutableIntStateOf(latest?.recreation ?: 5) }
+    var isSaving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(latest?.id) {
-        if (latest != null) {
+        if (latest != null && hydratedId != latest.id && !hasUserEdited) {
             health = latest.health
             career = latest.career
             finances = latest.finances
@@ -88,6 +109,7 @@ fun LifeBalanceScreen(
             personalGrowth = latest.personalGrowth
             mentalWellbeing = latest.mentalWellbeing
             recreation = latest.recreation
+            hydratedId = latest.id
         }
     }
 
@@ -130,7 +152,7 @@ fun LifeBalanceScreen(
                 val webColor = MaterialTheme.colorScheme.outlineVariant
                 val fillColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f)
                 val strokeColor = MaterialTheme.colorScheme.primary
-                val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                val labelColor = MaterialTheme.colorScheme.onSurface
                 val labelStyle = MaterialTheme.typography.labelSmall.copy(color = labelColor)
                 val textMeasurer = rememberTextMeasurer()
                 val scores = axes.map { it.second }
@@ -154,7 +176,6 @@ fun LifeBalanceScreen(
                         val count = scores.size
                         val step = (2f * PI.toFloat()) / count
 
-                        // Concentric rings
                         for (ring in 1..5) {
                             val r = maxRadius * (ring / 5f)
                             val ringPath = Path()
@@ -168,7 +189,6 @@ fun LifeBalanceScreen(
                             drawPath(ringPath, color = webColor, style = Stroke(width = 1.dp.toPx()))
                         }
 
-                        // Spokes & Perimeter Labels
                         for (i in 0 until count) {
                             val angle = -PI.toFloat() / 2f + i * step
                             val x = center.x + maxRadius * cos(angle)
@@ -186,7 +206,6 @@ fun LifeBalanceScreen(
                             )
                         }
 
-                        // Data polygon
                         val dataPath = Path()
                         scores.forEachIndexed { idx, value ->
                             val ratio = (value.coerceIn(1, 10)) / 10f
@@ -204,27 +223,74 @@ fun LifeBalanceScreen(
 
             // Domain Sliders
             YearOsCard {
-                Text(
-                    text = "Rate your current alignment (1 – 10)",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Rate your current alignment (1 – 10)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (hasUserEdited) {
+                        Surface(
+                            shape = RoundedCornerShape(YearOsRadius.Full),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.testTag("balance_unsaved_badge"),
+                        ) {
+                            Text(
+                                text = "Unsaved",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.warning,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
-                BalanceSliderRow("Health", health) { health = it }
-                BalanceSliderRow("Career", career) { career = it }
-                BalanceSliderRow("Finances", finances) { finances = it }
-                BalanceSliderRow("Relationships", relationships) { relationships = it }
-                BalanceSliderRow("Personal Growth", personalGrowth) { personalGrowth = it }
-                BalanceSliderRow("Mental Well-being", mentalWellbeing) { mentalWellbeing = it }
-                BalanceSliderRow("Recreation", recreation) { recreation = it }
+                BalanceSliderRow("Health", health) { health = it; hasUserEdited = true; errorMsg = null }
+                BalanceSliderRow("Career", career) { career = it; hasUserEdited = true; errorMsg = null }
+                BalanceSliderRow("Finances", finances) { finances = it; hasUserEdited = true; errorMsg = null }
+                BalanceSliderRow("Relationships", relationships) { relationships = it; hasUserEdited = true; errorMsg = null }
+                BalanceSliderRow("Personal Growth", personalGrowth) { personalGrowth = it; hasUserEdited = true; errorMsg = null }
+                BalanceSliderRow("Mental Well-being", mentalWellbeing) { mentalWellbeing = it; hasUserEdited = true; errorMsg = null }
+                BalanceSliderRow("Recreation", recreation) { recreation = it; hasUserEdited = true; errorMsg = null }
+            }
+
+            if (!errorMsg.isNullOrBlank()) {
+                Text(
+                    text = errorMsg!!,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
 
             YearOsPrimaryButton(
-                text = "Save check-in",
+                text = if (isSaving) "Saving..." else "Save check-in",
+                enabled = !isSaving,
                 onClick = {
-                    onSaveCheckIn(
-                        health, career, finances, relationships, personalGrowth, mentalWellbeing, recreation,
-                    )
+                    val withResult = onSaveCheckInWithResult
+                    if (withResult != null) {
+                        isSaving = true
+                        withResult(
+                            health, career, finances, relationships, personalGrowth, mentalWellbeing, recreation,
+                        ) { ok, msg ->
+                            isSaving = false
+                            if (ok) {
+                                hasUserEdited = false
+                                errorMsg = null
+                            } else {
+                                errorMsg = msg ?: "Unable to save check-in."
+                            }
+                        }
+                    } else {
+                        onSaveCheckIn(
+                            health, career, finances, relationships, personalGrowth, mentalWellbeing, recreation,
+                        )
+                        hasUserEdited = false
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()

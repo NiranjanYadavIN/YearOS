@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.rounded.SelfImprovement
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.HorizontalDivider
@@ -103,6 +104,8 @@ fun TodayDashboardScreen(
     onSaveReflection: (String) -> Unit,
     onOpenGoals: () -> Unit = {},
     onOpenJournal: () -> Unit = {},
+    onOpenQuickAdd: (() -> Unit)? = null,
+    onStartFocusWithTask: ((String) -> Unit)? = null,
 ) {
     val ext = LocalYearOsColors.current
     val haptics = rememberYearOsHaptics()
@@ -134,10 +137,14 @@ fun TodayDashboardScreen(
     val scheduledTodayTasks = remember(state.tasks, todayIso) {
         state.tasks.filter { CalendarEngine.isTaskScheduledForDate(it, todayIso) }
     }
-    val topPriorities = remember(scheduledTodayTasks) {
-        val top = scheduledTodayTasks.filter { it.isTopPriority }
-        (if (top.isNotEmpty()) top else scheduledTodayTasks).take(3)
+    val truePriorities = remember(scheduledTodayTasks) {
+        scheduledTodayTasks.filter { it.isTopPriority }
     }
+    val isPriorityFallback = truePriorities.isEmpty() && scheduledTodayTasks.isNotEmpty()
+    val displayedTodayTasks = remember(truePriorities, scheduledTodayTasks) {
+        (if (truePriorities.isNotEmpty()) truePriorities else scheduledTodayTasks).take(3)
+    }
+    val extraPrioritiesCount = (truePriorities.size - 3).coerceAtLeast(0)
 
     val todayHabits = remember(state.habits, todayIso) {
         state.habits.filter { CalendarEngine.isHabitScheduledForDate(it, todayIso) }
@@ -181,7 +188,7 @@ fun TodayDashboardScreen(
         }
     }
 
-    val nextFocusTask = topPriorities.firstOrNull {
+    val nextFocusTask = displayedTodayTasks.firstOrNull {
         !AnalyticsEngine.isTaskCompletedOnDate(it, todayIso, taskLogsByPair)
     }?.title ?: state.focusTimer.activeTaskTitle.ifBlank { "Deep Focus Session" }
     val timerTotalMinutes = (state.focusTimer.totalSeconds / 60).coerceAtLeast(1)
@@ -224,10 +231,46 @@ fun TodayDashboardScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-                YearOsThemeToggleButton(
-                    isDark = ext.isDark,
-                    onToggle = onToggleTheme,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                ) {
+                    if (onOpenQuickAdd != null) {
+                        Surface(
+                            onClick = {
+                                haptics.tick()
+                                onOpenQuickAdd()
+                            },
+                            shape = RoundedCornerShape(YearOsRadius.Full),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("today_quick_add_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = YearOsSpacing.Sm, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Quick add",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                    YearOsThemeToggleButton(
+                        isDark = ext.isDark,
+                        onToggle = onToggleTheme,
+                    )
+                }
             }
 
             if (existingDayNote?.isRestDay == true) {
@@ -264,7 +307,7 @@ fun TodayDashboardScreen(
                             Text(
                                 text = "Welcome back · $daysAway quiet days",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
                                 text = "Try a 2-min reset in Comeback Mode.",
@@ -429,18 +472,28 @@ fun TodayDashboardScreen(
                 }
             }
 
-            // Three Daily Priorities
+            // Three Daily Priorities (clearly distinguishing Top Priorities vs Scheduled fallback)
             Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Today's priorities",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isPriorityFallback) "Scheduled today" else "Today's priorities",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.testTag("today_priorities_heading"),
+                        )
+                        if (isPriorityFallback) {
+                            Text(
+                                text = "Suggested from today's schedule · tap a task to star it",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
@@ -489,7 +542,7 @@ fun TodayDashboardScreen(
                     }
                 }
 
-                if (topPriorities.isEmpty()) {
+                if (displayedTodayTasks.isEmpty()) {
                     YearOsCard(onClick = { onOpenTaskEditor(null) }) {
                         Text(
                             text = "No priorities set for today",
@@ -498,14 +551,14 @@ fun TodayDashboardScreen(
                         )
                         Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
                         Text(
-                            text = "Tap to add top priorities.",
+                            text = "Pick 1-3 things that will make today count.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 } else {
                     YearOsCard(modifier = Modifier.fillMaxWidth()) {
-                        topPriorities.forEachIndexed { idx, task ->
+                        displayedTodayTasks.forEachIndexed { idx, task ->
                             if (idx > 0) {
                                 HorizontalDivider(
                                     color = ext.subtleCardBorder,
@@ -516,7 +569,7 @@ fun TodayDashboardScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(56.dp)
+                                    .heightIn(min = 56.dp)
                                     .clip(RoundedCornerShape(YearOsRadius.Md))
                                     .clickable {
                                         if (isDoneToday) haptics.toggle(false) else haptics.confirm()
@@ -544,7 +597,7 @@ fun TodayDashboardScreen(
                                     } else {
                                         MaterialTheme.colorScheme.onSurface
                                     },
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
@@ -554,6 +607,24 @@ fun TodayDashboardScreen(
                                         style = MonoLabelTextStyle,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                }
+                                if (onStartFocusWithTask != null && !isDoneToday) {
+                                    IconButton(
+                                        onClick = {
+                                            haptics.confirm()
+                                            onStartFocusWithTask(task.title)
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("today_priority_focus_${task.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Focus on ${task.title}",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = {
@@ -571,6 +642,18 @@ fun TodayDashboardScreen(
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
+                            }
+                        }
+                        if (extraPrioritiesCount > 0) {
+                            HorizontalDivider(color = ext.subtleCardBorder)
+                            TextButton(
+                                onClick = onOpenDailyPlanner,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("today_more_priorities_button"),
+                            ) {
+                                Text("+$extraPrioritiesCount more priorities in Timeline")
                             }
                         }
                     }
@@ -881,25 +964,41 @@ fun TodayDashboardScreen(
                         .fillMaxWidth()
                         .testTag("today_reflection_input"),
                 )
+                val savedReflection = existingDayNote?.dailyReflection.orEmpty()
+                val canSaveOrClear = (reflectionDraft.trim() != savedReflection.trim()) &&
+                    (reflectionDraft.isNotBlank() || savedReflection.isNotBlank())
+                val isClearingSaved = reflectionDraft.isBlank() && savedReflection.isNotBlank()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = YearOsSpacing.Xs),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Text(
+                        text = when {
+                            isReflectionDirty && canSaveOrClear -> "Unsaved changes"
+                            savedReflection.isNotBlank() -> "Saved locally"
+                            else -> ""
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     TextButton(
                         onClick = {
                             haptics.confirm()
                             onSaveReflection(reflectionDraft)
                             isReflectionDirty = false
                         },
-                        enabled = reflectionDraft.isNotBlank(),
-                        modifier = Modifier.testTag("today_reflection_save_button"),
+                        enabled = canSaveOrClear,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("today_reflection_save_button"),
                     ) {
                         Text(
-                            text = "Save reflection",
+                            text = if (isClearingSaved) "Clear reflection" else "Save reflection",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (reflectionDraft.isNotBlank()) {
+                            color = if (canSaveOrClear) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant

@@ -26,6 +26,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import java.util.Calendar
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Hotel
 import androidx.compose.material.icons.rounded.Share
@@ -54,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.yearos.android.domain.AnalyticsEngine
 import com.yearos.android.domain.CalendarEngine
 import com.yearos.android.ui.components.YearOsCard
+import com.yearos.android.ui.components.YearOsPillChip
 import com.yearos.android.ui.components.YearOsThemeToggleButton
 import com.yearos.android.ui.components.YearOsTonalBanner
 import com.yearos.android.ui.theme.LocalYearOsColors
@@ -62,6 +66,7 @@ import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
 import com.yearos.android.util.rememberYearOsHaptics
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun YearInPixelsScreen(
     state: YearOsMainState,
@@ -72,16 +77,34 @@ fun YearInPixelsScreen(
     val context = LocalContext.current
     val ext = LocalYearOsColors.current
     val haptics = rememberYearOsHaptics()
-    val years = remember(state.currentYear, state.allGoals, state.focusSessions, state.habitLogs, state.journalEntries) {
+    val years = remember(
+        state.currentYear,
+        state.allGoals,
+        state.focusSessions,
+        state.habitLogs,
+        state.journalEntries,
+        state.tasks,
+        state.taskLogs,
+        state.milestones,
+        state.dayNotes,
+    ) {
         CalendarEngine.availableYears(
             goalYears = state.allGoals.map { it.targetYear } + state.currentYear,
             focusDates = state.focusSessions.map { it.dateIso },
             habitDates = state.habitLogs.map { it.dateIso },
             journalDates = state.journalEntries.map { it.dateIso },
+            taskDates = state.tasks.map { it.dateIso } + state.taskLogs.map { it.dateIso },
+            milestoneDates = state.milestones.mapNotNull { it.completedDateIso ?: it.dueDateIso.takeIf { d -> d.isNotBlank() } },
+            dayNoteDates = state.dayNotes.map { it.dateIso },
         )
     }
 
-    var selectedYear by remember(state.currentYear) { mutableIntStateOf(state.currentYear) }
+    var selectedYear by rememberSaveable(state.currentYear) { mutableIntStateOf(state.currentYear) }
+    var isMonthZoom by rememberSaveable { mutableStateOf(false) }
+    var zoomedMonth by rememberSaveable(state.todayIso) {
+        val currentMonth = CalendarEngine.parseIso(state.todayIso)?.get(Calendar.MONTH)?.plus(1) ?: 1
+        mutableIntStateOf(currentMonth)
+    }
     val totalDaysInSelectedYear = CalendarEngine.daysInYear(selectedYear)
 
     val pixelDays = remember(
@@ -110,7 +133,7 @@ fun YearInPixelsScreen(
         )
     }
 
-    var selectedDayIso by remember(selectedYear, state.todayIso) {
+    var selectedDayIso by rememberSaveable(selectedYear, state.todayIso) {
         mutableStateOf(
             if (selectedYear == state.currentYear) state.todayIso else "$selectedYear-01-01",
         )
@@ -251,120 +274,268 @@ fun YearInPixelsScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
 
-            // 365/366 Interactive Pixel Matrix (12 columns)
-            YearOsCard {
-                val monthInitials = listOf("J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D")
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    monthInitials.forEach { m ->
-                        Text(
-                            text = m,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.weight(1f),
-                        )
+            // View Mode Switcher (Annual Overview vs Accessible >=48dp Month Zoom)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
+            ) {
+                YearOsPillChip(
+                    label = "Year Overview",
+                    selected = !isMonthZoom,
+                    onClick = { isMonthZoom = false },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("pixels_mode_overview"),
+                )
+                YearOsPillChip(
+                    label = "Month Zoom",
+                    selected = isMonthZoom,
+                    onClick = {
+                        val cal = CalendarEngine.parseIso(selectedDayIso)
+                        if (cal != null) {
+                            zoomedMonth = cal.get(Calendar.MONTH) + 1
+                        }
+                        isMonthZoom = true
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("pixels_mode_month_zoom"),
+                )
+            }
+
+            val byMonthAndDay = remember(pixelDays) {
+                pixelDays.associateBy { day ->
+                    val cal = CalendarEngine.parseIso(day.dateIso)
+                    if (cal != null) {
+                        (cal.get(Calendar.MONTH) + 1) to cal.get(Calendar.DAY_OF_MONTH)
+                    } else {
+                        1 to 1
                     }
                 }
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+            }
 
-                val byMonthAndDay = remember(pixelDays) {
-                    pixelDays.associateBy { day ->
-                        val cal = CalendarEngine.parseIso(day.dateIso)
-                        if (cal != null) {
-                            (cal.get(Calendar.MONTH) + 1) to cal.get(Calendar.DAY_OF_MONTH)
-                        } else {
-                            1 to 1
+            if (!isMonthZoom) {
+                // 365/366 Interactive Pixel Matrix (12 columns)
+                YearOsCard {
+                    val monthInitials = listOf("J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        monthInitials.forEachIndexed { idx, m ->
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 32.dp)
+                                    .clip(RoundedCornerShape(YearOsRadius.Xs))
+                                    .clickable {
+                                        haptics.tick()
+                                        zoomedMonth = idx + 1
+                                        isMonthZoom = true
+                                    }
+                                    .semantics {
+                                        contentDescription = "Zoom to month ${idx + 1}"
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = m,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (dayOfMonth in 1..31) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                for (month in 1..12) {
+                                    val day = byMonthAndDay[month to dayOfMonth]
+                                    if (day == null) {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(16.dp),
+                                        )
+                                    } else {
+                                        val isSelected = day.dateIso == selectedDayIso
+                                        val cellColor = when {
+                                            day.intensity == -1 -> Color.Transparent
+                                            day.isMilestone -> MaterialTheme.colorScheme.primary
+                                            day.intensity == 0 -> ext.pixelRest
+                                            day.intensity == 1 -> ext.pixelLevel1
+                                            day.intensity == 2 -> ext.pixelLevel2
+                                            else -> ext.pixelLevel3
+                                        }
+                                        val borderColor = when {
+                                            isSelected -> MaterialTheme.colorScheme.onSurface
+                                            day.isMilestone -> MaterialTheme.colorScheme.primaryContainer
+                                            day.intensity == -1 -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+                                            else -> Color.Transparent
+                                        }
+                                        val borderWidth = if (isSelected || day.isMilestone) 1.5.dp else 1.dp
+                                        val statusWord = when {
+                                            day.intensity == -1 -> "Upcoming"
+                                            day.isMilestone -> "Milestone ${day.milestoneTitle}"
+                                            day.isRestDay -> "Rest day"
+                                            day.intensity == 3 -> "Deep focus"
+                                            day.intensity >= 1 -> "Active"
+                                            else -> "No activity"
+                                        }
+                                        val label = "${CalendarEngine.formatShortMonthDayYear(day.dateIso)}, day ${day.dayOfYear}, $statusWord, ${day.completedTasks} of ${day.totalTasks} priorities, ${day.completedHabits} of ${day.totalHabits} habits, ${day.focusMinutes}m focus"
+
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(16.dp)
+                                                .clip(RoundedCornerShape(YearOsRadius.Xs))
+                                                .background(cellColor)
+                                                .border(borderWidth, borderColor, RoundedCornerShape(YearOsRadius.Xs))
+                                                .clickable {
+                                                    haptics.tick()
+                                                    selectedDayIso = day.dateIso
+                                                    zoomedMonth = month
+                                                }
+                                                .semantics { contentDescription = label }
+                                                .testTag("pixel_cell_${day.dayOfYear}"),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Tap any month header for 48dp zoom",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "Rest",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            LegendDot(ext.pixelRest, MaterialTheme.colorScheme.outlineVariant)
+                            LegendDot(ext.pixelLevel1, Color.Transparent)
+                            LegendDot(ext.pixelLevel2, Color.Transparent)
+                            LegendDot(ext.pixelLevel3, Color.Transparent)
+                            Text(
+                                text = "Deep",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (dayOfMonth in 1..31) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            for (month in 1..12) {
-                                val day = byMonthAndDay[month to dayOfMonth]
-                                if (day == null) {
-                                    Spacer(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(16.dp),
-                                    )
-                                } else {
+            } else {
+                val monthNames = listOf(
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+                )
+                YearOsCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                    ) {
+                        monthNames.forEachIndexed { idx, name ->
+                            val monthNum = idx + 1
+                            YearOsPillChip(
+                                label = name,
+                                selected = zoomedMonth == monthNum,
+                                onClick = { zoomedMonth = monthNum },
+                                modifier = Modifier.testTag("pixels_month_chip_$monthNum"),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+                    val monthDays = remember(byMonthAndDay, zoomedMonth) {
+                        (1..31).mapNotNull { dom -> byMonthAndDay[zoomedMonth to dom] }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs)) {
+                        monthDays.chunked(5).forEach { weekSlice ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                            ) {
+                                weekSlice.forEach { day ->
+                                    val dom = day.dateIso.takeLast(2).toIntOrNull() ?: day.dayOfYear
                                     val isSelected = day.dateIso == selectedDayIso
-                                    val cellColor = when {
-                                        day.intensity == -1 -> Color.Transparent
-                                        day.isMilestone -> MaterialTheme.colorScheme.primary
+                                    val bg = when {
+                                        isSelected -> MaterialTheme.colorScheme.primary
+                                        day.intensity == -1 -> MaterialTheme.colorScheme.surfaceContainerLow
+                                        day.isMilestone -> MaterialTheme.colorScheme.primaryContainer
                                         day.intensity == 0 -> ext.pixelRest
                                         day.intensity == 1 -> ext.pixelLevel1
                                         day.intensity == 2 -> ext.pixelLevel2
                                         else -> ext.pixelLevel3
                                     }
-                                    val borderColor = when {
-                                        isSelected -> MaterialTheme.colorScheme.onSurface
-                                        day.isMilestone -> MaterialTheme.colorScheme.primaryContainer
-                                        day.intensity == -1 -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                        else -> Color.Transparent
+                                    val fg = when {
+                                        isSelected -> MaterialTheme.colorScheme.onPrimary
+                                        day.isMilestone -> MaterialTheme.colorScheme.onPrimaryContainer
+                                        day.intensity >= 2 -> MaterialTheme.colorScheme.onPrimary
+                                        else -> MaterialTheme.colorScheme.onSurface
                                     }
-                                    val borderWidth = if (isSelected || day.isMilestone) 1.5.dp else 1.dp
-                                    val label = "${CalendarEngine.formatShortMonthDayYear(day.dateIso)}, day ${day.dayOfYear}"
-
+                                    val statusWord = when {
+                                        day.intensity == -1 -> "Upcoming"
+                                        day.isMilestone -> "Milestone ${day.milestoneTitle}"
+                                        day.isRestDay -> "Rest day"
+                                        day.intensity == 3 -> "Deep focus"
+                                        day.intensity >= 1 -> "Active"
+                                        else -> "No activity"
+                                    }
+                                    val label = "${CalendarEngine.formatShortMonthDayYear(day.dateIso)}, day ${day.dayOfYear}, $statusWord, ${day.completedTasks} of ${day.totalTasks} priorities, ${day.completedHabits} of ${day.totalHabits} habits, ${day.focusMinutes}m focus"
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(16.dp)
-                                            .clip(RoundedCornerShape(YearOsRadius.Xs))
-                                            .background(cellColor)
-                                            .border(borderWidth, borderColor, RoundedCornerShape(YearOsRadius.Xs))
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(YearOsRadius.Md))
+                                            .background(bg)
+                                            .border(
+                                                width = if (isSelected) 2.dp else 1.dp,
+                                                color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant,
+                                                shape = RoundedCornerShape(YearOsRadius.Md),
+                                            )
                                             .clickable {
                                                 haptics.tick()
                                                 selectedDayIso = day.dateIso
                                             }
                                             .semantics { contentDescription = label }
-                                            .testTag("pixel_cell_${day.dayOfYear}"),
-                                    )
+                                            .testTag("pixel_zoom_cell_${day.dayOfYear}"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = dom.toString(),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = fg,
+                                        )
+                                    }
+                                }
+                                repeat(5 - weekSlice.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Intensity",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = "Rest",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        LegendDot(ext.pixelRest, MaterialTheme.colorScheme.outlineVariant)
-                        LegendDot(ext.pixelLevel1, Color.Transparent)
-                        LegendDot(ext.pixelLevel2, Color.Transparent)
-                        LegendDot(ext.pixelLevel3, Color.Transparent)
-                        Text(
-                            text = "Deep",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }
@@ -380,7 +551,7 @@ fun YearInPixelsScreen(
                         Text(
                             text = "${CalendarEngine.formatShortMonthDay(selectedDay.dateIso)} · Day ${selectedDay.dayOfYear}",
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                         val tag = when {
                             selectedDay.intensity == -1 -> "Upcoming day"

@@ -114,3 +114,7 @@ dependencies {
 
   "ksp"(libs.androidx.room.compiler)
 }
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+}

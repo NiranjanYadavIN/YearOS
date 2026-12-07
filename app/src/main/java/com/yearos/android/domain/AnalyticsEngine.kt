@@ -40,6 +40,14 @@ data class YearWrappedStats(
     val definingMilestones: List<MilestoneEntity>,
 )
 
+enum class GoalPaceStatus {
+    COMPLETED,
+    ARCHIVED,
+    OVERDUE,
+    ON_TRACK,
+    AT_RISK,
+}
+
 data class InsightsSummary(
     val totalPeriodFocusMinutes: Int,
     val barValues: List<Pair<String, Int>>, // label to minutes
@@ -49,6 +57,7 @@ data class InsightsSummary(
     val completedHabitsCount: Int,
     val activeGoalsCount: Int,
     val onTrackGoalsCount: Int,
+    val overdueGoalsCount: Int = 0,
     val observationText: String,
 )
 
@@ -72,6 +81,48 @@ object AnalyticsEngine {
         if (linked.isEmpty()) return if (goal.isCompleted) 1f else 0f
         val done = linked.count { it.isCompleted }
         return (done.toFloat() / linked.size.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun classifyGoalPace(
+        goal: GoalEntity,
+        milestones: List<MilestoneEntity>,
+        todayIso: String = CalendarEngine.todayIso(),
+    ): GoalPaceStatus {
+        if (goal.isArchived) return GoalPaceStatus.ARCHIVED
+        if (goal.isCompleted) return GoalPaceStatus.COMPLETED
+        val daysLeft = CalendarEngine.daysBetween(todayIso, goal.dueDateIso)
+        if (daysLeft < 0) return GoalPaceStatus.OVERDUE
+        val progress = calculateGoalProgress(goal, milestones)
+        if (progress >= 1f) return GoalPaceStatus.ON_TRACK
+        val startIso = if (goal.createdAtMillis > 0L) {
+            val createdIso = CalendarEngine.millisToIso(goal.createdAtMillis)
+            if (createdIso <= goal.dueDateIso) createdIso else goal.dueDateIso
+        } else {
+            val yearStart = "${goal.targetYear}-01-01"
+            if (yearStart <= goal.dueDateIso) yearStart else goal.dueDateIso
+        }
+        val totalDays = CalendarEngine.daysBetween(startIso, goal.dueDateIso).coerceAtLeast(1)
+        val elapsedDays = CalendarEngine.daysBetween(startIso, todayIso).coerceIn(0, totalDays)
+        val expectedFraction = elapsedDays.toFloat() / totalDays.toFloat()
+        return when {
+            progress == 0f && (daysLeft <= 14 || expectedFraction >= 0.5f) -> GoalPaceStatus.AT_RISK
+            progress + 0.15f >= expectedFraction -> GoalPaceStatus.ON_TRACK
+            daysLeft >= 14 && expectedFraction < 0.35f -> GoalPaceStatus.ON_TRACK
+            else -> GoalPaceStatus.AT_RISK
+        }
+    }
+
+    fun effectiveHabitStartIso(
+        habit: HabitEntity,
+        earliestCompletedIso: String? = null,
+    ): String {
+        val explicitStart = habit.startDateIso.takeIf { it.isNotBlank() && CalendarEngine.isValidIsoDate(it) }
+            ?: if (habit.createdAtMillis > 0L) CalendarEngine.millisToIso(habit.createdAtMillis) else ""
+        return when {
+            explicitStart.isBlank() -> earliestCompletedIso.orEmpty()
+            earliestCompletedIso != null && earliestCompletedIso < explicitStart -> earliestCompletedIso
+            else -> explicitStart
+        }
     }
 
     fun calculateHabitStreakDays(
@@ -191,10 +242,10 @@ object AnalyticsEngine {
         val totalFocusMinutes = periodFocus.sumOf { it.durationMinutes }
 
         val bars: List<Pair<String, Int>> = if (isMonthly) {
-            // 4 weekly buckets across last 28..30 days
-            val chunks = windowDates.chunked(7).takeLast(4)
-            chunks.mapIndexed { idx, chunk ->
-                val chunkSet = chunk.toSet()
+            // Partition all 30 days into 4 contiguous buckets [8, 7, 7, 8] so sum(bars) == totalFocusMinutes
+            val ranges = listOf(0 until 8, 8 until 15, 15 until 22, 22 until windowDates.size)
+            ranges.mapIndexed { idx, range ->
+                val chunkSet = range.map { windowDates[it] }.toSet()
                 val mins = periodFocus.filter { it.dateIso in chunkSet }.sumOf { it.durationMinutes }
                 "W${idx + 1}" to mins
             }
@@ -227,14 +278,8 @@ object AnalyticsEngine {
             .groupBy { it.habitId }
             .mapValues { (_, list) -> list.minOf { it.dateIso } }
 
-        for (habit in habits) {
-            val createdIso = if (habit.createdAtMillis > 0L) CalendarEngine.millisToIso(habit.createdAtMillis) else ""
-            val earliestLogIso = earliestCompletedByHabit[habit.id]
-            val effectiveStartIso = when {
-                createdIso.isBlank() -> ""
-                earliestLogIso != null && earliestLogIso < createdIso -> earliestLogIso
-                else -> createdIso
-            }
+        for (habit in habits.filter { it.isActive }) {
+            val effectiveStartIso = effectiveHabitStartIso(habit, earliestCompletedByHabit[habit.id])
             for (date in activeDates) {
                 if (effectiveStartIso.isNotBlank() && date < effectiveStartIso) continue
                 if (CalendarEngine.isHabitScheduledForDate(habit, date)) {
@@ -252,15 +297,15 @@ object AnalyticsEngine {
         val habitPct = if (scheduledTotal == 0) 0 else ((completedTotal * 100f) / scheduledTotal).roundToInt()
 
         val activeGoals = goals.filter { !it.isArchived && !it.isCompleted }
-        val onTrack = activeGoals.count { goal ->
-            val progress = calculateGoalProgress(goal, milestones)
-            val daysLeft = CalendarEngine.daysBetween(todayIso, goal.dueDateIso)
-            progress >= 0.5f || daysLeft >= 14
-        }
+        val goalPaces = activeGoals.map { classifyGoalPace(it, milestones, todayIso) }
+        val onTrack = goalPaces.count { it == GoalPaceStatus.ON_TRACK }
+        val overdue = goalPaces.count { it == GoalPaceStatus.OVERDUE }
 
         val observation = when {
             periodFocus.isEmpty() && completedTotal == 0 && journalEntries.isEmpty() ->
                 "Start logging habits, focus sessions, or journal reflections to reveal your personal patterns."
+            overdue > 0 ->
+                "$overdue active goal${if (overdue == 1) " is" else "s are"} past target date. Consider reviewing milestones or adjusting timelines."
             journalEntries.isNotEmpty() && periodFocus.isNotEmpty() -> {
                 val journalDates = journalEntries.map { it.dateIso }.toSet()
                 val journalFocusAvg = periodFocus.filter { it.dateIso in journalDates }
@@ -289,6 +334,7 @@ object AnalyticsEngine {
             completedHabitsCount = completedTotal,
             activeGoalsCount = activeGoals.size,
             onTrackGoalsCount = onTrack,
+            overdueGoalsCount = overdue,
             observationText = observation,
         )
     }

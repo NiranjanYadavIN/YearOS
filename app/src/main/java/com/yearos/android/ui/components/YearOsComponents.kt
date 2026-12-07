@@ -38,9 +38,11 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.filled.Flag
@@ -57,6 +59,7 @@ import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Today
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,6 +67,8 @@ import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -74,6 +79,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -285,7 +291,7 @@ fun YearOsFloatingNavBar(
     ) {
         Row(
             modifier = Modifier
-                .widthIn(max = 396.dp)
+                .widthIn(max = 460.dp)
                 .fillMaxWidth()
                 .shadow(
                     elevation = if (ext.isDark) 16.dp else 12.dp,
@@ -352,7 +358,10 @@ fun YearOsFloatingNavBar(
                             },
                         )
                         .padding(horizontal = 2.dp, vertical = 4.dp)
-                        .semantics { selected = isSelected }
+                        .semantics {
+                            selected = isSelected
+                            contentDescription = tab.label
+                        }
                         .testTag("nav_tab_${tab.name.lowercase()}"),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -420,7 +429,9 @@ fun YearOsCard(
         }
         .padding(YearOsSpacing.Md)
 
-    Column(modifier = baseModifier, content = content)
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Column(modifier = baseModifier, content = content)
+    }
 }
 
 @Composable
@@ -429,14 +440,16 @@ fun YearOsTonalBanner(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(YearOsRadius.Xl)
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .padding(YearOsSpacing.Md),
-        content = content,
-    )
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .padding(YearOsSpacing.Md),
+            content = content,
+        )
+    }
 }
 
 @Composable
@@ -504,7 +517,7 @@ fun YearOsPrimaryButton(
                 contentColor = contentColor,
             ),
             modifier = modifier
-                .height(52.dp)
+                .heightIn(min = 52.dp)
                 .minimumInteractiveComponentSize()
                 .offset { IntOffset(0, pressOffset.roundToPx()) },
         ) {
@@ -512,7 +525,11 @@ fun YearOsPrimaryButton(
                 Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(YearOsSpacing.Sm))
             }
-            Text(text = text, style = MaterialTheme.typography.labelLarge)
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }
@@ -647,7 +664,7 @@ fun YearOsProgressBar(
     progress: Float,
     modifier: Modifier = Modifier,
     trackColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
-    fillColor: Color = MaterialTheme.colorScheme.primaryContainer,
+    fillColor: Color = MaterialTheme.colorScheme.primary,
 ) {
     val reducedMotion = LocalReducedMotion.current
     val clamped = progress.coerceIn(0f, 1f)
@@ -660,7 +677,7 @@ fun YearOsProgressBar(
         },
         label = "progress_fill",
     )
-    val darkAwareFill = if (LocalYearOsColors.current.isDark) {
+    val highContrastFill = if (LocalYearOsColors.current.isDark) {
         MaterialTheme.colorScheme.primary
     } else {
         fillColor
@@ -670,7 +687,12 @@ fun YearOsProgressBar(
             .fillMaxWidth()
             .height(10.dp)
             .clip(RoundedCornerShape(YearOsRadius.Full))
-            .background(trackColor),
+            .background(trackColor)
+            .border(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+                shape = RoundedCornerShape(YearOsRadius.Full),
+            ),
     ) {
         if (animatedProgress > 0f) {
             Box(
@@ -678,7 +700,7 @@ fun YearOsProgressBar(
                     .fillMaxWidth(animatedProgress)
                     .height(10.dp)
                     .clip(RoundedCornerShape(YearOsRadius.Full))
-                    .background(darkAwareFill),
+                    .background(highContrastFill),
             )
         }
     }
@@ -735,6 +757,9 @@ fun YearOsFeedbackBanner(
     visible: Boolean,
     message: String,
     isError: Boolean = false,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val reducedMotion = LocalReducedMotion.current
@@ -751,7 +776,7 @@ fun YearOsFeedbackBanner(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(YearOsRadius.Lg))
                 .background(bg)
-                .padding(YearOsSpacing.Md),
+                .padding(horizontal = YearOsSpacing.Md, vertical = YearOsSpacing.Sm),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Sm),
         ) {
@@ -765,7 +790,37 @@ fun YearOsFeedbackBanner(
                 text = message,
                 style = MaterialTheme.typography.labelMedium,
                 color = fg,
+                modifier = Modifier.weight(1f),
             )
+            if (!actionLabel.isNullOrBlank() && onAction != null) {
+                TextButton(
+                    onClick = onAction,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("feedback_banner_action"),
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = fg,
+                    )
+                }
+            }
+            if (onDismiss != null) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("feedback_banner_dismiss"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss notification",
+                        tint = fg,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -791,11 +846,17 @@ fun YearOsConfirmationDialog(
             )
         },
         text = {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         },
         dismissButton = {
             TextButton(

@@ -85,6 +85,9 @@ fun GoalDetailsScreen(
     onBack: () -> Unit,
     onToggleTheme: () -> Unit,
     onSaveGoal: (id: Long, title: String, category: String, dueDateIso: String, whyNote: String) -> Unit,
+    onSaveGoalWithResult: (
+        (id: Long, title: String, category: String, dueDateIso: String, whyNote: String, onResult: (Boolean, String?) -> Unit) -> Unit
+    )? = null,
     onToggleGoalComplete: (GoalEntity) -> Unit,
     onArchiveGoal: (GoalEntity) -> Unit,
     onUnarchiveGoal: (GoalEntity) -> Unit = {},
@@ -93,6 +96,7 @@ fun GoalDetailsScreen(
     onToggleMilestone: (MilestoneEntity) -> Unit,
     onDeleteMilestone: (MilestoneEntity) -> Unit,
     onOpenHabitEditor: (Long?) -> Unit,
+    onOpenHabitEditorForGoal: ((Long?, Long?) -> Unit)? = null,
 ) {
     val ext = LocalYearOsColors.current
     val haptics = rememberYearOsHaptics()
@@ -100,8 +104,8 @@ fun GoalDetailsScreen(
     val milestones = remember(state.milestones, goalId) {
         state.milestones.filter { it.goalId == goalId }.sortedBy { it.sortOrder }
     }
-    val linkedHabits = remember(state.habits, goalId) {
-        state.habits.filter { it.linkedGoalId == goalId }
+    val linkedHabits = remember(state.allHabits, goalId) {
+        state.allHabits.filter { it.linkedGoalId == goalId }
     }
 
     var hydratedGoalId by rememberSaveable(goalId) { mutableStateOf<Long?>(null) }
@@ -118,6 +122,7 @@ fun GoalDetailsScreen(
     var showGoalDatePicker by remember { mutableStateOf(false) }
     var showArchiveConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var isSavingGoal by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(goal?.id, goal?.whyNote, goal?.title, goal?.category, goal?.dueDateIso) {
@@ -319,6 +324,16 @@ fun GoalDetailsScreen(
                         .fillMaxWidth()
                         .testTag("goal_detail_due_input"),
                 )
+                val normalizedDuePreview = CalendarEngine.normalizeDateInput(dueDraft)
+                if (normalizedDuePreview != null && normalizedDuePreview < state.todayIso && !goal.isCompleted) {
+                    Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
+                    Text(
+                        text = "Target date is in the past — this goal is overdue.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.warning,
+                        modifier = Modifier.testTag("goal_detail_overdue_warning"),
+                    )
+                }
                 Spacer(modifier = Modifier.height(YearOsSpacing.Md))
                 YearOsProgressBar(progress = progress)
                 Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
@@ -429,7 +444,9 @@ fun GoalDetailsScreen(
                                             haptics.reject()
                                             onDeleteMilestone(milestone)
                                         },
-                                        modifier = Modifier.size(48.dp),
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("milestone_delete_${milestone.id}"),
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
@@ -457,7 +474,14 @@ fun GoalDetailsScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     TextButton(
-                        onClick = { onOpenHabitEditor(null) },
+                        onClick = {
+                            val openForGoal = onOpenHabitEditorForGoal
+                            if (openForGoal != null) {
+                                openForGoal(null, goal.id)
+                            } else {
+                                onOpenHabitEditor(null)
+                            }
+                        },
                         modifier = Modifier.testTag("goal_add_linked_habit_button"),
                     ) {
                         Text("+ New habit")
@@ -478,7 +502,14 @@ fun GoalDetailsScreen(
                     ) {
                         linkedHabits.forEach { habit ->
                             Surface(
-                                onClick = { onOpenHabitEditor(habit.id) },
+                                onClick = {
+                                    val openForGoal = onOpenHabitEditorForGoal
+                                    if (openForGoal != null) {
+                                        openForGoal(habit.id, goal.id)
+                                    } else {
+                                        onOpenHabitEditor(habit.id)
+                                    }
+                                },
                                 shape = RoundedCornerShape(YearOsRadius.Full),
                                 color = MaterialTheme.colorScheme.surfaceContainer,
                                 modifier = Modifier.testTag("goal_linked_habit_${habit.id}"),
@@ -494,10 +525,11 @@ fun GoalDetailsScreen(
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(16.dp),
                                     )
+                                    val pausedLabel = if (!habit.isActive) " (Paused)" else ""
                                     Text(
-                                        text = "${habit.title} · ${habit.timeOfDay}",
+                                        text = "${habit.title} · ${habit.timeOfDay}$pausedLabel",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                             }
@@ -538,7 +570,8 @@ fun GoalDetailsScreen(
             }
 
             YearOsPrimaryButton(
-                text = "Save changes",
+                text = if (isSavingGoal) "Saving..." else "Save changes",
+                enabled = !isSavingGoal,
                 onClick = {
                     val normalizedDue = CalendarEngine.normalizeDateInput(dueDraft)
                     when {
@@ -546,11 +579,33 @@ fun GoalDetailsScreen(
                         normalizedDue == null -> validationError = "Enter a valid target date (YYYY-MM-DD)."
                         else -> {
                             dueDraft = normalizedDue
-                            isTitleDirty = false
-                            isCategoryDirty = false
-                            isDueDirty = false
-                            isWhyDirty = false
-                            onSaveGoal(goal.id, titleDraft, categoryDraft, normalizedDue, whyDraft)
+                            val withResult = onSaveGoalWithResult
+                            if (withResult != null) {
+                                isSavingGoal = true
+                                withResult(
+                                    goal.id,
+                                    titleDraft.trim(),
+                                    categoryDraft,
+                                    normalizedDue,
+                                    whyDraft.trim(),
+                                ) { ok, msg ->
+                                    isSavingGoal = false
+                                    if (ok) {
+                                        isTitleDirty = false
+                                        isCategoryDirty = false
+                                        isDueDirty = false
+                                        isWhyDirty = false
+                                    } else {
+                                        validationError = msg ?: "Unable to save goal."
+                                    }
+                                }
+                            } else {
+                                isTitleDirty = false
+                                isCategoryDirty = false
+                                isDueDirty = false
+                                isWhyDirty = false
+                                onSaveGoal(goal.id, titleDraft.trim(), categoryDraft, normalizedDue, whyDraft.trim())
+                            }
                         }
                     }
                 },

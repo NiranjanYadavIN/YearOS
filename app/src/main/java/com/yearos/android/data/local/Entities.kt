@@ -56,6 +56,7 @@ data class HabitEntity(
     val restDayProtection: Boolean = true,
     val isActive: Boolean = true,
     val createdAtMillis: Long = System.currentTimeMillis(),
+    val startDateIso: String = "",
 )
 
 @Serializable
@@ -117,7 +118,10 @@ data class TaskLogEntity(
 )
 
 @Serializable
-@Entity(tableName = "focus_sessions")
+@Entity(
+    tableName = "focus_sessions",
+    indices = [Index(value = ["sessionId"], unique = true)],
+)
 data class FocusSessionEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val taskTitle: String,
@@ -125,6 +129,7 @@ data class FocusSessionEntity(
     val durationMinutes: Int,
     val modeLabel: String, // Pomodoro, Deep, Break
     val completedAtMillis: Long = System.currentTimeMillis(),
+    val sessionId: String? = null,
 )
 
 @Serializable

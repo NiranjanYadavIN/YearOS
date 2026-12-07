@@ -20,6 +20,9 @@ interface YearOsDao {
     @Query("SELECT * FROM goals WHERE id = :goalId")
     fun observeGoal(goalId: Long): Flow<GoalEntity?>
 
+    @Query("SELECT * FROM goals WHERE id = :goalId LIMIT 1")
+    suspend fun getGoalOnce(goalId: Long): GoalEntity?
+
     @Query("SELECT * FROM goals")
     suspend fun getAllGoalsOnce(): List<GoalEntity>
 
@@ -48,6 +51,9 @@ interface YearOsDao {
     @Query("SELECT * FROM milestones WHERE goalId = :goalId ORDER BY sortOrder ASC, dueDateIso ASC, id ASC")
     fun observeMilestonesForGoal(goalId: Long): Flow<List<MilestoneEntity>>
 
+    @Query("SELECT * FROM milestones WHERE goalId = :goalId")
+    suspend fun getMilestonesForGoalOnce(goalId: Long): List<MilestoneEntity>
+
     @Query("SELECT * FROM milestones")
     suspend fun getAllMilestonesOnce(): List<MilestoneEntity>
 
@@ -63,6 +69,9 @@ interface YearOsDao {
     // Habits & Logs
     @Query("SELECT * FROM habits WHERE isActive = 1 ORDER BY timeOfDay ASC, id ASC")
     fun observeActiveHabits(): Flow<List<HabitEntity>>
+
+    @Query("SELECT * FROM habits ORDER BY isActive DESC, timeOfDay ASC, id ASC")
+    fun observeAllHabits(): Flow<List<HabitEntity>>
 
     @Query("SELECT * FROM habits")
     suspend fun getAllHabitsOnce(): List<HabitEntity>
@@ -135,8 +144,14 @@ interface YearOsDao {
     @Query("SELECT * FROM focus_sessions")
     suspend fun getAllFocusSessionsOnce(): List<FocusSessionEntity>
 
+    @Query("SELECT * FROM focus_sessions WHERE sessionId = :sessionId LIMIT 1")
+    suspend fun getFocusSessionBySessionId(sessionId: String): FocusSessionEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFocusSession(session: FocusSessionEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFocusSessionIfAbsent(session: FocusSessionEntity): Long
 
     // Journal Entries
     @Query("SELECT * FROM journal_entries ORDER BY dateIso DESC, createdAtMillis DESC")
@@ -212,6 +227,9 @@ interface YearOsDao {
 
     @Query("SELECT * FROM day_notes WHERE dateIso = :dateIso")
     fun observeDayNote(dateIso: String): Flow<DayNoteEntity?>
+
+    @Query("SELECT * FROM day_notes WHERE dateIso = :dateIso LIMIT 1")
+    suspend fun getDayNoteOnce(dateIso: String): DayNoteEntity?
 
     @Query("SELECT * FROM day_notes")
     suspend fun getAllDayNotesOnce(): List<DayNoteEntity>

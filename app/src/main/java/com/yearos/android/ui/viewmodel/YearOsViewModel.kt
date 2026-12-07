@@ -22,8 +22,14 @@ import com.yearos.android.data.local.QuarterlyResetEntity
 import com.yearos.android.data.local.TaskLogEntity
 import com.yearos.android.data.local.VisionItemEntity
 import com.yearos.android.data.preferences.FocusTimerPersistedState
+import com.yearos.android.data.preferences.FutureCapsuleDraftState
+import com.yearos.android.data.preferences.JournalDraftState
 import com.yearos.android.data.preferences.UserPreferencesRepository
 import com.yearos.android.data.preferences.UserPreferencesSnapshot
+import com.yearos.android.data.repository.BackupIoException
+import com.yearos.android.data.repository.BackupSizeExceededException
+import com.yearos.android.data.repository.BackupUnsupportedVersionException
+import com.yearos.android.data.repository.BackupValidationException
 import com.yearos.android.data.repository.YearOsBackupBundle
 import com.yearos.android.data.repository.YearOsRepository
 import com.yearos.android.domain.CalendarEngine
@@ -45,9 +51,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.Calendar
 import java.util.GregorianCalendar
 import java.util.UUID
@@ -70,18 +81,41 @@ class YearOsViewModel(
     private var bannerJob: Job? = null
     private val _isJournalUnlocked = MutableStateFlow(false)
     private val _liveFocusRemainingSeconds = MutableStateFlow<Int?>(null)
+    private val _pendingBackupPreview = MutableStateFlow<BackupPreviewState?>(null)
+    private val _isRestoringBackup = MutableStateFlow(false)
+    private val _undoAction = MutableStateFlow<UndoActionState?>(null)
+    private var undoJob: Job? = null
+    private var pendingUndoRestore: (suspend () -> Unit)? = null
+
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+    private val toggleMutexes = ConcurrentHashMap<String, Mutex>()
 
     private inline fun launchSingleFlight(
         key: String,
+        crossinline onFailure: (Throwable) -> Unit = {},
         crossinline block: suspend () -> Unit,
     ) {
         if (!inFlightKeys.add(key)) return
         viewModelScope.launch {
             try {
                 block()
+            } catch (t: Throwable) {
+                onFailure(t)
+                showBanner(t.localizedMessage ?: "Action could not be completed", isError = true)
             } finally {
                 inFlightKeys.remove(key)
+            }
+        }
+    }
+
+    private fun launchSerialized(key: String, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            val mutex = toggleMutexes.computeIfAbsent(key) { Mutex() }
+            mutex.withLock {
+                runCatching { block() }
+                    .onFailure { err ->
+                        showBanner(err.localizedMessage ?: "Unable to update item", isError = true)
+                    }
             }
         }
     }
@@ -92,6 +126,7 @@ class YearOsViewModel(
         val allGoals: List<GoalEntity>,
         val milestones: List<MilestoneEntity>,
         val habits: List<HabitEntity>,
+        val allHabits: List<HabitEntity>,
         val habitLogs: List<HabitLogEntity>,
         val tasks: List<DailyTaskEntity>,
     )
@@ -105,6 +140,22 @@ class YearOsViewModel(
         val futureCapsules: List<FutureCapsuleEntity>,
         val quarterlyResets: List<QuarterlyResetEntity>,
         val dayNotes: List<DayNoteEntity>,
+    )
+
+    private data class DraftBundle(
+        val journalDraft: JournalDraftState,
+        val capsuleDraft: FutureCapsuleDraftState,
+        val resetDrafts: Map<String, QuarterlyResetDraft>,
+        val plannerNotes: Map<String, String>,
+    )
+
+    private data class UiOverlayBundle(
+        val todayIso: String,
+        val banner: Pair<String, Boolean>?,
+        val journalUnlocked: Boolean,
+        val backupPreview: BackupPreviewState?,
+        val isRestoringBackup: Boolean,
+        val undoAction: UndoActionState?,
     )
 
     private data class TimerRunSpec(
@@ -122,6 +173,7 @@ class YearOsViewModel(
         repository.allGoals,
         repository.milestones,
         repository.habits,
+        repository.allHabits,
         repository.habitLogs,
         repository.tasks,
     ) { arr ->
@@ -132,8 +184,9 @@ class YearOsViewModel(
             allGoals = arr[2] as List<GoalEntity>,
             milestones = arr[3] as List<MilestoneEntity>,
             habits = arr[4] as List<HabitEntity>,
-            habitLogs = arr[5] as List<HabitLogEntity>,
-            tasks = arr[6] as List<DailyTaskEntity>,
+            allHabits = arr[5] as List<HabitEntity>,
+            habitLogs = arr[6] as List<HabitLogEntity>,
+            tasks = arr[7] as List<DailyTaskEntity>,
         )
     }
 
@@ -160,6 +213,51 @@ class YearOsViewModel(
         )
     }
 
+    private val draftBundleFlow = combine(
+        prefsRepo.journalDraftFlow,
+        prefsRepo.capsuleDraftFlow,
+        prefsRepo.resetDraftsJsonFlow,
+        prefsRepo.plannerNotesJsonFlow,
+    ) { journalDraft, capsuleDraft, resetJson, plannerNotesJson ->
+        val resetDrafts = if (resetJson.isBlank()) {
+            emptyMap()
+        } else {
+            runCatching { json.decodeFromString<Map<String, QuarterlyResetDraft>>(resetJson) }
+                .getOrDefault(emptyMap())
+        }
+        val plannerNotes = if (plannerNotesJson.isBlank()) {
+            emptyMap()
+        } else {
+            runCatching { json.decodeFromString<Map<String, String>>(plannerNotesJson) }
+                .getOrDefault(emptyMap())
+        }
+        DraftBundle(
+            journalDraft = journalDraft,
+            capsuleDraft = capsuleDraft,
+            resetDrafts = resetDrafts,
+            plannerNotes = plannerNotes,
+        )
+    }
+
+    private val overlayBundleFlow = combine(
+        _todayIso,
+        _statusBanner,
+        _isJournalUnlocked,
+        _pendingBackupPreview,
+        _isRestoringBackup,
+        _undoAction,
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        UiOverlayBundle(
+            todayIso = arr[0] as String,
+            banner = arr[1] as Pair<String, Boolean>?,
+            journalUnlocked = arr[2] as Boolean,
+            backupPreview = arr[3] as BackupPreviewState?,
+            isRestoringBackup = arr[4] as Boolean,
+            undoAction = arr[5] as UndoActionState?,
+        )
+    }
+
     private val effectiveFocusTimerFlow: Flow<FocusTimerPersistedState> = combine(
         prefsRepo.focusTimerFlow,
         _liveFocusRemainingSeconds,
@@ -175,26 +273,19 @@ class YearOsViewModel(
         bundle1Flow,
         bundle2Flow,
         effectiveFocusTimerFlow,
-        _todayIso,
-        _statusBanner,
-        _isJournalUnlocked,
-    ) { arr ->
-        @Suppress("UNCHECKED_CAST")
-        val b1 = arr[0] as CoreBundle1
-        val b2 = arr[1] as CoreBundle2
-        val timer = arr[2] as FocusTimerPersistedState
-        val today = arr[3] as String
-        val banner = arr[4] as Pair<String, Boolean>?
-        val unlocked = arr[5] as Boolean
+        draftBundleFlow,
+        overlayBundleFlow,
+    ) { b1, b2, timer, drafts, overlay ->
         YearOsMainState(
             isLoading = false,
-            todayIso = today,
-            currentYear = today.take(4).toIntOrNull() ?: CalendarEngine.currentYear(),
+            todayIso = overlay.todayIso,
+            currentYear = overlay.todayIso.take(4).toIntOrNull() ?: CalendarEngine.currentYear(),
             preferences = b1.prefs,
             goals = b1.goals,
             allGoals = b1.allGoals,
             milestones = b1.milestones,
             habits = b1.habits,
+            allHabits = b1.allHabits,
             habitLogs = b1.habitLogs,
             tasks = b1.tasks,
             taskLogs = b2.taskLogs,
@@ -206,9 +297,16 @@ class YearOsViewModel(
             quarterlyResets = b2.quarterlyResets,
             dayNotes = b2.dayNotes,
             focusTimer = timer,
-            statusBannerMessage = banner?.first,
-            statusBannerIsError = banner?.second ?: false,
-            isJournalUnlocked = unlocked,
+            statusBannerMessage = overlay.banner?.first,
+            statusBannerIsError = overlay.banner?.second ?: false,
+            isJournalUnlocked = overlay.journalUnlocked,
+            journalDraft = drafts.journalDraft,
+            capsuleDraft = drafts.capsuleDraft,
+            resetDrafts = drafts.resetDrafts,
+            plannerQuickNoteDrafts = drafts.plannerNotes,
+            pendingBackupPreview = overlay.backupPreview,
+            isRestoringBackup = overlay.isRestoringBackup,
+            undoAction = overlay.undoAction,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -217,7 +315,6 @@ class YearOsViewModel(
     )
 
     init {
-        // Ensure daily reminder schedules stay synchronized on app launch
         viewModelScope.launch {
             runCatching {
                 if (prefsRepo.getPreferencesOnce().onboardingCompleted) {
@@ -226,7 +323,6 @@ class YearOsViewModel(
             }
         }
 
-        // Targeted single-shot midnight watcher (zero idle 1s polling)
         viewModelScope.launch {
             while (isActive) {
                 refreshDate()
@@ -234,7 +330,6 @@ class YearOsViewModel(
             }
         }
 
-        // In-memory focus timer ticker: runs ONLY while timer is actively running, without 1s DataStore disk writes
         viewModelScope.launch {
             prefsRepo.focusTimerFlow
                 .map {
@@ -298,14 +393,18 @@ class YearOsViewModel(
     private suspend fun completeFocusSessionFromTimer(spec: TimerRunSpec) {
         val mins = (spec.totalSeconds / 60).coerceAtLeast(1)
         val effectiveSessionId = spec.sessionId.ifBlank { "legacy_${spec.targetEndEpochMillis}" }
-        val logged = repository.completeFocusTimerSession(
-            sessionId = effectiveSessionId,
-            taskTitle = spec.activeTaskTitle,
-            durationMinutes = mins,
-            modeLabel = spec.modeLabel,
-            totalSeconds = spec.totalSeconds,
-            completedAtEpochMillis = spec.targetEndEpochMillis,
-        )
+        val logged = runCatching {
+            repository.completeFocusTimerSession(
+                sessionId = effectiveSessionId,
+                taskTitle = spec.activeTaskTitle,
+                durationMinutes = mins,
+                modeLabel = spec.modeLabel,
+                totalSeconds = spec.totalSeconds,
+                completedAtEpochMillis = spec.targetEndEpochMillis,
+            )
+        }.onFailure {
+            showBanner("Unable to log focus session: ${it.localizedMessage}", isError = true)
+        }.getOrDefault(false)
         _liveFocusRemainingSeconds.value = null
         if (logged) {
             val isBreak = spec.modeLabel.equals("Break", ignoreCase = true)
@@ -347,6 +446,37 @@ class YearOsViewModel(
         _statusBanner.value = null
     }
 
+    private fun registerUndo(message: String, action: suspend () -> Unit) {
+        undoJob?.cancel()
+        val id = UUID.randomUUID().toString()
+        pendingUndoRestore = action
+        _undoAction.value = UndoActionState(id = id, message = message)
+        undoJob = viewModelScope.launch {
+            delay(6_000L)
+            if (_undoAction.value?.id == id) {
+                _undoAction.value = null
+                pendingUndoRestore = null
+            }
+        }
+    }
+
+    fun performUndo() {
+        val restore = pendingUndoRestore ?: return
+        undoJob?.cancel()
+        _undoAction.value = null
+        pendingUndoRestore = null
+        launchSingleFlight("undo_action") {
+            restore()
+            showBanner("Restored")
+        }
+    }
+
+    fun dismissUndo() {
+        undoJob?.cancel()
+        _undoAction.value = null
+        pendingUndoRestore = null
+    }
+
     fun setJournalUnlocked(unlocked: Boolean) {
         _isJournalUnlocked.value = unlocked
     }
@@ -357,11 +487,80 @@ class YearOsViewModel(
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+        viewModelScope.launch {
+            runCatching { prefsRepo.setThemeMode(mode) }
+                .onFailure { showBanner("Unable to update theme", isError = true) }
+        }
     }
 
     fun markNotificationPromptShown() {
-        viewModelScope.launch { prefsRepo.markNotificationPromptShown() }
+        viewModelScope.launch {
+            runCatching { prefsRepo.markNotificationPromptShown() }
+        }
+    }
+
+    fun setCoachMarksCompleted(completed: Boolean) {
+        viewModelScope.launch {
+            runCatching { prefsRepo.setCoachMarksCompleted(completed) }
+        }
+    }
+
+    fun updateJournalDraft(mood: String, promptIndex: Int, content: String, gratitude: String) {
+        viewModelScope.launch {
+            runCatching {
+                prefsRepo.saveJournalDraft(
+                    JournalDraftState(
+                        mood = mood,
+                        promptIndex = promptIndex,
+                        content = content,
+                        gratitude = gratitude,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun updateCapsuleDraft(title: String, letterBody: String, promise: String, unlockDateIso: String) {
+        viewModelScope.launch {
+            runCatching {
+                prefsRepo.saveCapsuleDraft(
+                    FutureCapsuleDraftState(
+                        title = title,
+                        letterBody = letterBody,
+                        promise = promise,
+                        unlockDateIso = unlockDateIso,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun updateResetDraft(quarterKey: String, winsNote: String, letGoNote: String, pillars: List<String>) {
+        viewModelScope.launch {
+            runCatching {
+                val updated = uiState.value.resetDrafts.toMutableMap()
+                updated[quarterKey] = QuarterlyResetDraft(
+                    winsNote = winsNote,
+                    letGoNote = letGoNote,
+                    pillars = pillars,
+                )
+                prefsRepo.saveResetDraftsJson(json.encodeToString(updated))
+            }
+        }
+    }
+
+    fun updatePlannerQuickNoteDraft(dateIso: String, note: String) {
+        viewModelScope.launch {
+            runCatching {
+                val updated = uiState.value.plannerQuickNoteDrafts.toMutableMap()
+                if (note.isEmpty()) {
+                    updated.remove(dateIso)
+                } else {
+                    updated[dateIso] = note
+                }
+                prefsRepo.savePlannerNotesJson(json.encodeToString(updated))
+            }
+        }
     }
 
     private fun mapPriorityToGoalCategory(priority: String?): String = when {
@@ -378,8 +577,12 @@ class YearOsViewModel(
         priorities: List<String>,
         firstGoalTitle: String,
         firstHabitTitle: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("onboarding") {
+        launchSingleFlight(
+            key = "onboarding",
+            onFailure = { onResult(false, it.localizedMessage) },
+        ) {
             prefsRepo.saveOnboarding(userName, priorities)
             val year = CalendarEngine.currentYear()
             val goalId = if (firstGoalTitle.isNotBlank()) {
@@ -402,17 +605,27 @@ class YearOsViewModel(
                         timeOfDay = "Morning",
                         reminderTime = "07:30",
                         linkedGoalId = goalId,
+                        startDateIso = CalendarEngine.todayIso(),
                     ),
                 )
             }
-            syncRemindersFromPrefs()
+            runCatching { syncRemindersFromPrefs() }
+            onResult(true, null)
         }
     }
 
-    fun updateProfile(userName: String, priorities: List<String>) {
-        launchSingleFlight("update_profile") {
+    fun updateProfile(
+        userName: String,
+        priorities: List<String>,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        launchSingleFlight(
+            key = "update_profile",
+            onFailure = { onResult(false, it.localizedMessage) },
+        ) {
             prefsRepo.updateProfile(userName, priorities)
             showBanner("Profile saved")
+            onResult(true, null)
         }
     }
 
@@ -427,9 +640,12 @@ class YearOsViewModel(
         category: String,
         dueDateIso: String,
         whyNote: String,
-        onSaved: (Long) -> Unit = {},
+        onResult: (Boolean, Long, String?) -> Unit = { _, _, _ -> },
     ) {
-        launchSingleFlight("save_goal_$id") {
+        launchSingleFlight(
+            key = "save_goal_$id",
+            onFailure = { onResult(false, 0L, it.localizedMessage) },
+        ) {
             val year = dueDateIso.take(4).toIntOrNull() ?: CalendarEngine.currentYear()
             val existing = uiState.value.allGoals.firstOrNull { it.id == id }
             val savedId = repository.saveGoal(
@@ -447,7 +663,7 @@ class YearOsViewModel(
                 ),
             )
             showBanner(if (id == 0L) "Goal created" else "Goal updated")
-            onSaved(savedId)
+            onResult(true, savedId, null)
         }
     }
 
@@ -476,7 +692,7 @@ class YearOsViewModel(
     }
 
     fun toggleGoalComplete(goal: GoalEntity) {
-        viewModelScope.launch {
+        launchSerialized("goal_complete_${goal.id}") {
             val next = !goal.isCompleted
             repository.updateGoal(
                 goal.copy(
@@ -487,8 +703,16 @@ class YearOsViewModel(
         }
     }
 
-    fun addMilestone(goalId: Long, title: String, dueDateIso: String) {
-        launchSingleFlight("add_milestone_$goalId") {
+    fun addMilestone(
+        goalId: Long,
+        title: String,
+        dueDateIso: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        launchSingleFlight(
+            key = "add_milestone_$goalId",
+            onFailure = { onResult(false, it.localizedMessage) },
+        ) {
             val order = uiState.value.milestones.count { it.goalId == goalId }
             repository.saveMilestone(
                 MilestoneEntity(
@@ -499,29 +723,70 @@ class YearOsViewModel(
                 ),
             )
             showBanner("Milestone added")
+            onResult(true, null)
         }
     }
 
     fun toggleMilestone(milestone: MilestoneEntity) {
-        viewModelScope.launch { repository.toggleMilestone(milestone) }
+        launchSerialized("milestone_${milestone.id}") {
+            repository.toggleMilestone(milestone)
+        }
     }
 
     fun deleteMilestone(milestone: MilestoneEntity) {
-        viewModelScope.launch { repository.deleteMilestone(milestone) }
+        launchSerialized("delete_milestone_${milestone.id}") {
+            repository.deleteMilestone(milestone)
+            registerUndo("Milestone \"${milestone.title}\" removed") {
+                repository.restoreMilestone(milestone)
+            }
+        }
     }
 
     // Habits
     fun toggleHabitForDate(habitId: Long, dateIso: String = uiState.value.todayIso) {
-        viewModelScope.launch { repository.toggleHabitForDate(habitId, dateIso) }
+        launchSerialized("habit_${habitId}_$dateIso") {
+            repository.toggleHabitForDate(habitId, dateIso)
+        }
+    }
+
+    fun setHabitActive(habit: HabitEntity, isActive: Boolean) {
+        launchSerialized("habit_active_${habit.id}") {
+            repository.setHabitActive(habit, isActive)
+            runCatching { syncRemindersFromPrefs() }
+                .onFailure {
+                    showBanner(
+                        if (isActive) "Habit resumed, but reminder sync failed" else "Habit paused",
+                        isError = isActive,
+                    )
+                    return@launchSerialized
+                }
+            showBanner(if (isActive) "Habit resumed" else "Habit paused")
+        }
     }
 
     suspend fun getHabitOnce(habitId: Long): HabitEntity? = repository.getHabitOnce(habitId)
 
-    fun saveHabit(habit: HabitEntity, onDone: () -> Unit = {}) {
-        launchSingleFlight("save_habit_${habit.id}") {
-            repository.saveHabit(habit)
-            syncRemindersFromPrefs()
-            showBanner("Habit saved")
+    fun saveHabit(
+        habit: HabitEntity,
+        onDone: () -> Unit = {},
+        onError: (String) -> Unit = {},
+    ) {
+        launchSingleFlight(
+            key = "save_habit_${habit.id}",
+            onFailure = { onError(it.localizedMessage ?: "Failed to save habit") },
+        ) {
+            val normalizedHabit = if (habit.id == 0L && habit.startDateIso.isBlank()) {
+                habit.copy(startDateIso = CalendarEngine.todayIso())
+            } else {
+                habit
+            }
+            repository.saveHabit(normalizedHabit)
+            val syncResult = runCatching { syncRemindersFromPrefs() }
+            if (syncResult.isSuccess) {
+                showBanner("Habit saved")
+            } else {
+                showBanner("Habit saved, but reminder scheduling failed. Retry in Notifications.", isError = true)
+            }
             onDone()
         }
     }
@@ -529,7 +794,7 @@ class YearOsViewModel(
     fun deleteHabit(habitId: Long, onDone: () -> Unit = {}) {
         launchSingleFlight("delete_habit_$habitId") {
             repository.deleteHabit(habitId)
-            syncRemindersFromPrefs()
+            runCatching { syncRemindersFromPrefs() }
             showBanner("Habit removed")
             onDone()
         }
@@ -538,8 +803,15 @@ class YearOsViewModel(
     // Tasks
     suspend fun getTaskOnce(taskId: Long): DailyTaskEntity? = repository.getTaskOnce(taskId)
 
-    fun saveTask(task: DailyTaskEntity, onDone: () -> Unit = {}) {
-        launchSingleFlight("save_task_${task.id}") {
+    fun saveTask(
+        task: DailyTaskEntity,
+        onDone: () -> Unit = {},
+        onError: (String) -> Unit = {},
+    ) {
+        launchSingleFlight(
+            key = "save_task_${task.id}",
+            onFailure = { onError(it.localizedMessage ?: "Failed to save task") },
+        ) {
             repository.saveTask(task)
             showBanner("Task saved to timeline")
             onDone()
@@ -547,30 +819,59 @@ class YearOsViewModel(
     }
 
     fun toggleTask(task: DailyTaskEntity, dateIso: String = uiState.value.todayIso) {
-        viewModelScope.launch { repository.toggleTask(task, dateIso) }
+        launchSerialized("task_${task.id}_$dateIso") {
+            repository.toggleTask(task, dateIso)
+        }
     }
 
     fun deleteTask(taskId: Long, onDone: () -> Unit = {}) {
         launchSingleFlight("delete_task_$taskId") {
+            val existing = repository.getTaskOnce(taskId)
             repository.deleteTask(taskId)
-            showBanner("Task deleted")
+            if (existing != null && existing.recurrence == "None") {
+                registerUndo("Task \"${existing.title}\" deleted") {
+                    repository.saveTask(existing)
+                }
+            } else {
+                showBanner("Task deleted")
+            }
             onDone()
         }
     }
 
-    fun saveQuickNote(dateIso: String, note: String) {
-        viewModelScope.launch { repository.saveQuickNote(dateIso, note) }
+    fun saveQuickNote(
+        dateIso: String,
+        note: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        launchSingleFlight(
+            key = "save_quick_note_$dateIso",
+            onFailure = { onResult(false, it.localizedMessage) },
+        ) {
+            repository.saveQuickNote(dateIso, note)
+            updatePlannerQuickNoteDraft(dateIso, "")
+            showBanner("Quick note saved")
+            onResult(true, null)
+        }
     }
 
-    fun saveDailyReflection(dateIso: String, reflection: String) {
-        viewModelScope.launch {
+    fun saveDailyReflection(
+        dateIso: String,
+        reflection: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        launchSingleFlight(
+            key = "save_reflection_$dateIso",
+            onFailure = { onResult(false, it.localizedMessage) },
+        ) {
             repository.saveDailyReflection(dateIso, reflection)
-            showBanner("Daily reflection saved")
+            showBanner(if (reflection.isBlank()) "Daily reflection cleared" else "Daily reflection saved")
+            onResult(true, null)
         }
     }
 
     fun toggleRestDay(dateIso: String) {
-        viewModelScope.launch {
+        launchSerialized("rest_day_$dateIso") {
             repository.toggleRestDay(dateIso)
             showBanner("Day status updated")
         }
@@ -579,88 +880,96 @@ class YearOsViewModel(
     // Focus Timer
     fun selectFocusPreset(modeLabel: String, minutes: Int) {
         viewModelScope.launch {
-            ReminderScheduler.cancelFocusCompletion(getApplication())
-            _liveFocusRemainingSeconds.value = null
-            val seconds = minutes * 60
-            prefsRepo.saveFocusTimerState(
-                uiState.value.focusTimer.copy(
-                    modeLabel = modeLabel,
-                    totalSeconds = seconds,
-                    remainingSeconds = seconds,
-                    isRunning = false,
-                    targetEndEpochMillis = 0L,
-                    sessionId = "",
-                ),
-            )
+            runCatching {
+                ReminderScheduler.cancelFocusCompletion(getApplication())
+                _liveFocusRemainingSeconds.value = null
+                val seconds = minutes * 60
+                prefsRepo.saveFocusTimerState(
+                    uiState.value.focusTimer.copy(
+                        modeLabel = modeLabel,
+                        totalSeconds = seconds,
+                        remainingSeconds = seconds,
+                        isRunning = false,
+                        targetEndEpochMillis = 0L,
+                        sessionId = "",
+                    ),
+                )
+            }.onFailure { showBanner("Unable to switch focus preset", isError = true) }
         }
     }
 
     fun updateFocusTaskTitle(title: String) {
         viewModelScope.launch {
-            prefsRepo.saveFocusTimerState(uiState.value.focusTimer.copy(activeTaskTitle = title))
+            runCatching {
+                prefsRepo.saveFocusTimerState(uiState.value.focusTimer.copy(activeTaskTitle = title))
+            }
         }
     }
 
     fun toggleFocusStartPause() {
         viewModelScope.launch {
-            val current = uiState.value.focusTimer
-            if (current.isRunning) {
-                val remaining = (_liveFocusRemainingSeconds.value
-                    ?: if (current.targetEndEpochMillis > 0L) {
-                        ((current.targetEndEpochMillis - System.currentTimeMillis()) / 1_000L).toInt()
-                    } else {
-                        current.remainingSeconds
-                    }).coerceIn(1, current.totalSeconds.coerceAtLeast(1))
-                ReminderScheduler.cancelFocusCompletion(getApplication())
-                _liveFocusRemainingSeconds.value = null
-                prefsRepo.saveFocusTimerState(
-                    current.copy(
-                        isRunning = false,
-                        remainingSeconds = remaining,
-                        targetEndEpochMillis = 0L,
-                        sessionId = "",
-                    ),
-                )
-            } else {
-                val rem = current.remainingSeconds.coerceAtLeast(1)
-                val targetEnd = System.currentTimeMillis() + (rem * 1_000L)
-                val sessionId = UUID.randomUUID().toString()
-                val totalMinutes = (current.totalSeconds / 60).coerceAtLeast(1)
-                ReminderScheduler.scheduleFocusCompletion(
-                    context = getApplication(),
-                    delaySeconds = rem.toLong(),
-                    taskTitle = current.activeTaskTitle.ifBlank { "Deep Focus" },
-                    totalMinutes = totalMinutes,
-                    modeLabel = current.modeLabel,
-                    totalSeconds = current.totalSeconds,
-                    sessionId = sessionId,
-                    targetEndEpochMillis = targetEnd,
-                )
-                prefsRepo.saveFocusTimerState(
-                    current.copy(
-                        isRunning = true,
-                        remainingSeconds = rem,
-                        targetEndEpochMillis = targetEnd,
+            runCatching {
+                val current = uiState.value.focusTimer
+                if (current.isRunning) {
+                    val remaining = (_liveFocusRemainingSeconds.value
+                        ?: if (current.targetEndEpochMillis > 0L) {
+                            ((current.targetEndEpochMillis - System.currentTimeMillis()) / 1_000L).toInt()
+                        } else {
+                            current.remainingSeconds
+                        }).coerceIn(1, current.totalSeconds.coerceAtLeast(1))
+                    ReminderScheduler.cancelFocusCompletion(getApplication())
+                    _liveFocusRemainingSeconds.value = null
+                    prefsRepo.saveFocusTimerState(
+                        current.copy(
+                            isRunning = false,
+                            remainingSeconds = remaining,
+                            targetEndEpochMillis = 0L,
+                            sessionId = "",
+                        ),
+                    )
+                } else {
+                    val rem = current.remainingSeconds.coerceAtLeast(1)
+                    val targetEnd = System.currentTimeMillis() + (rem * 1_000L)
+                    val sessionId = UUID.randomUUID().toString()
+                    val totalMinutes = (current.totalSeconds / 60).coerceAtLeast(1)
+                    ReminderScheduler.scheduleFocusCompletion(
+                        context = getApplication(),
+                        delaySeconds = rem.toLong(),
+                        taskTitle = current.activeTaskTitle.ifBlank { "Deep Focus" },
+                        totalMinutes = totalMinutes,
+                        modeLabel = current.modeLabel,
+                        totalSeconds = current.totalSeconds,
                         sessionId = sessionId,
-                    ),
-                )
-            }
+                        targetEndEpochMillis = targetEnd,
+                    )
+                    prefsRepo.saveFocusTimerState(
+                        current.copy(
+                            isRunning = true,
+                            remainingSeconds = rem,
+                            targetEndEpochMillis = targetEnd,
+                            sessionId = sessionId,
+                        ),
+                    )
+                }
+            }.onFailure { showBanner("Timer error: ${it.localizedMessage}", isError = true) }
         }
     }
 
     fun resetFocusTimer() {
         viewModelScope.launch {
-            ReminderScheduler.cancelFocusCompletion(getApplication())
-            _liveFocusRemainingSeconds.value = null
-            val current = uiState.value.focusTimer
-            prefsRepo.saveFocusTimerState(
-                current.copy(
-                    isRunning = false,
-                    remainingSeconds = current.totalSeconds,
-                    targetEndEpochMillis = 0L,
-                    sessionId = "",
-                ),
-            )
+            runCatching {
+                ReminderScheduler.cancelFocusCompletion(getApplication())
+                _liveFocusRemainingSeconds.value = null
+                val current = uiState.value.focusTimer
+                prefsRepo.saveFocusTimerState(
+                    current.copy(
+                        isRunning = false,
+                        remainingSeconds = current.totalSeconds,
+                        targetEndEpochMillis = 0L,
+                        sessionId = "",
+                    ),
+                )
+            }
         }
     }
 
@@ -670,25 +979,45 @@ class YearOsViewModel(
         promptText: String,
         content: String,
         gratitudeNote: String,
+        entryId: Long = 0L,
+        dateIso: String = CalendarEngine.todayIso(),
+        createdAtMillis: Long = System.currentTimeMillis(),
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("save_journal") {
+        launchSingleFlight(
+            key = "save_journal_$entryId",
+            onFailure = { onResult(false, it.localizedMessage ?: "Failed to save journal entry") },
+        ) {
             repository.saveJournalEntry(
                 JournalEntryEntity(
-                    dateIso = CalendarEngine.todayIso(),
+                    id = entryId,
+                    dateIso = dateIso,
                     mood = mood,
                     promptText = promptText,
                     content = content.trim(),
                     gratitudeNote = gratitudeNote.trim(),
+                    createdAtMillis = createdAtMillis,
                 ),
             )
-            showBanner("Journal entry saved")
+            if (entryId == 0L) {
+                prefsRepo.clearJournalDraft()
+            }
+            showBanner(if (entryId == 0L) "Journal entry saved" else "Journal entry updated")
+            onResult(true, null)
         }
     }
 
     fun deleteJournalEntry(id: Long) {
         launchSingleFlight("delete_journal_$id") {
+            val existing = uiState.value.journalEntries.firstOrNull { it.id == id }
             repository.deleteJournalEntry(id)
-            showBanner("Entry removed")
+            if (existing != null) {
+                registerUndo("Journal entry deleted") {
+                    repository.saveJournalEntry(existing)
+                }
+            } else {
+                showBanner("Entry removed")
+            }
         }
     }
 
@@ -701,8 +1030,12 @@ class YearOsViewModel(
         targetDateIso: String,
         linkedGoalId: Long?,
         targetYear: Int,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("save_vision") {
+        launchSingleFlight(
+            key = "save_vision",
+            onFailure = { onResult(false, it.localizedMessage ?: "Failed to save vision item") },
+        ) {
             repository.saveVisionItem(
                 VisionItemEntity(
                     title = title.trim(),
@@ -715,6 +1048,7 @@ class YearOsViewModel(
                 ),
             )
             showBanner("Added to Vision Board")
+            onResult(true, null)
         }
     }
 
@@ -741,8 +1075,12 @@ class YearOsViewModel(
         personalGrowth: Int,
         mentalWellbeing: Int,
         recreation: Int,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("save_life_balance") {
+        launchSingleFlight(
+            key = "save_life_balance",
+            onFailure = { onResult(false, it.localizedMessage ?: "Failed to save check-in") },
+        ) {
             repository.saveLifeBalance(
                 LifeBalanceEntity(
                     dateIso = CalendarEngine.todayIso(),
@@ -756,6 +1094,7 @@ class YearOsViewModel(
                 ),
             )
             showBanner("Life Balance check-in saved")
+            onResult(true, null)
         }
     }
 
@@ -765,8 +1104,12 @@ class YearOsViewModel(
         letterBody: String,
         promise: String,
         unlockDateIso: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("save_capsule") {
+        launchSingleFlight(
+            key = "save_capsule",
+            onFailure = { onResult(false, it.localizedMessage ?: "Failed to seal capsule") },
+        ) {
             repository.saveCapsule(
                 FutureCapsuleEntity(
                     title = title.trim(),
@@ -776,12 +1119,16 @@ class YearOsViewModel(
                     unlockDateIso = unlockDateIso.trim(),
                 ),
             )
+            prefsRepo.clearCapsuleDraft()
             showBanner("Time capsule sealed")
+            onResult(true, null)
         }
     }
 
     fun openCapsule(capsule: FutureCapsuleEntity) {
-        viewModelScope.launch { repository.markCapsuleOpened(capsule) }
+        launchSerialized("open_capsule_${capsule.id}") {
+            repository.markCapsuleOpened(capsule)
+        }
     }
 
     fun deleteCapsule(capsuleId: Long) {
@@ -797,8 +1144,12 @@ class YearOsViewModel(
         winsNote: String,
         letGoNote: String,
         pillars: List<String>,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("save_reset_$quarterKey") {
+        launchSingleFlight(
+            key = "save_reset_$quarterKey",
+            onFailure = { onResult(false, it.localizedMessage ?: "Failed to lock quarterly reset") },
+        ) {
             repository.saveQuarterlyReset(
                 QuarterlyResetEntity(
                     quarterKey = quarterKey,
@@ -807,7 +1158,10 @@ class YearOsViewModel(
                     pillarTitlesCsv = pillars.joinToString("|"),
                 ),
             )
+            val updatedDrafts = uiState.value.resetDrafts.toMutableMap().apply { remove(quarterKey) }
+            prefsRepo.saveResetDraftsJson(json.encodeToString(updatedDrafts))
             showBanner("$quarterKey plan locked")
+            onResult(true, null)
         }
     }
 
@@ -815,8 +1169,12 @@ class YearOsViewModel(
     fun activateComebackRestart(
         selectedMicroSteps: List<String>,
         enableSoftRamp: Boolean,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
-        launchSingleFlight("comeback_restart") {
+        launchSingleFlight(
+            key = "comeback_restart",
+            onFailure = { onResult(false, it.localizedMessage ?: "Failed to activate gentle restart") },
+        ) {
             val today = CalendarEngine.todayIso()
             val existingTodayTitles = repository.getAllTasksOnce()
                 .filter { CalendarEngine.isTaskScheduledForDate(it, today) }
@@ -845,6 +1203,7 @@ class YearOsViewModel(
             showBanner(
                 if (addedCount > 0) "Gentle restart ready" else "Micro-steps already scheduled for today",
             )
+            onResult(true, null)
         }
     }
 
@@ -866,17 +1225,23 @@ class YearOsViewModel(
                 eveningReflectionTime = eveningReflectionTime,
                 silenceDuringFocus = silenceDuringFocus,
             )
-            val habitTimes = repository.getActiveHabitsOnce().map { it.reminderTime }
-            ReminderScheduler.syncDailyReminders(
-                context = getApplication(),
-                morningEnabled = morningBriefEnabled,
-                morningTime = morningBriefTime,
-                habitEnabled = habitRemindersEnabled,
-                eveningEnabled = eveningReflectionEnabled,
-                eveningTime = eveningReflectionTime,
-                habitReminderTimes = habitTimes,
-            )
-            showBanner("Reminder schedule updated")
+            val syncResult = runCatching {
+                val habitTimes = repository.getActiveHabitsOnce().map { it.reminderTime }
+                ReminderScheduler.syncDailyReminders(
+                    context = getApplication(),
+                    morningEnabled = morningBriefEnabled,
+                    morningTime = morningBriefTime,
+                    habitEnabled = habitRemindersEnabled,
+                    eveningEnabled = eveningReflectionEnabled,
+                    eveningTime = eveningReflectionTime,
+                    habitReminderTimes = habitTimes,
+                )
+            }
+            if (syncResult.isSuccess) {
+                showBanner("Reminder schedule updated")
+            } else {
+                showBanner("Preferences saved, but WorkManager scheduling failed", isError = true)
+            }
         }
     }
 
@@ -902,9 +1267,111 @@ class YearOsViewModel(
 
     fun setBiometricLock(enabled: Boolean) {
         viewModelScope.launch {
-            prefsRepo.setBiometricLock(enabled)
-            if (!enabled) _isJournalUnlocked.value = true
-            showBanner(if (enabled) "Device lock enabled for journal" else "Device lock disabled")
+            runCatching {
+                prefsRepo.setBiometricLock(enabled)
+                if (!enabled) _isJournalUnlocked.value = true
+                showBanner(if (enabled) "Device lock enabled for journal" else "Device lock disabled")
+            }.onFailure {
+                showBanner("Unable to update journal lock setting", isError = true)
+            }
+        }
+    }
+
+    private suspend fun readBackupJsonBounded(uri: Uri): String = withContext(Dispatchers.IO) {
+        val maxBytes = YearOsBackupBundle.MAX_BACKUP_FILE_BYTES
+        val resolver = getApplication<Application>().contentResolver
+        val input = try {
+            resolver.openInputStream(uri)
+        } catch (se: SecurityException) {
+            throw SecurityException("Permission denied when opening the selected backup file.", se)
+        } ?: throw BackupIoException("Unable to open the selected backup file.")
+
+        input.use { stream ->
+            val buffer = ByteArray(8192)
+            val out = ByteArrayOutputStream()
+            var total = 0L
+            while (true) {
+                val read = stream.read(buffer)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw BackupSizeExceededException(
+                        "Backup file exceeds the 25 MB maximum size limit.",
+                    )
+                }
+                out.write(buffer, 0, read)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    private fun formatBackupFailureMessage(error: Throwable): String = when (error) {
+        is SecurityException -> "File access permission denied. Re-select the backup file."
+        is BackupSizeExceededException -> error.message ?: "Backup file is too large to restore safely."
+        is BackupUnsupportedVersionException ->
+            "${error.message}. Update YearOS to restore backups from newer versions."
+        is BackupValidationException -> error.message ?: "Backup failed integrity validation."
+        is SerializationException -> "File is not a valid YearOS JSON backup (corrupted or wrong format)."
+        is BackupIoException, is IOException ->
+            "Storage read/write error while handling backup: ${error.localizedMessage ?: "I/O failure"}"
+        else -> "Backup restore failed: ${error.localizedMessage ?: "unexpected error"}"
+    }
+
+    fun inspectBackupFromUri(uri: Uri) {
+        launchSingleFlight("inspect_backup") {
+            runCatching {
+                val raw = readBackupJsonBounded(uri)
+                val bundle = json.decodeFromString<YearOsBackupBundle>(raw)
+                val plan = repository.validateBackupBundle(bundle)
+                BackupPreviewState(
+                    sourceUri = uri,
+                    formatVersion = plan.formatVersion,
+                    exportedAtMillis = plan.exportedAtMillis,
+                    goalsCount = plan.goals.size,
+                    milestonesCount = plan.milestones.size,
+                    habitsCount = plan.habits.size,
+                    tasksCount = plan.dailyTasks.size,
+                    focusSessionsCount = plan.focusSessions.size,
+                    journalEntriesCount = plan.journalEntries.size,
+                    visionItemsCount = plan.visionItems.size,
+                    capsulesCount = plan.futureCapsules.size,
+                    omittedOrphansCount = plan.omittedOrphansCount,
+                    missingImagesCount = plan.missingImagesCount,
+                )
+            }.onSuccess { preview ->
+                _pendingBackupPreview.value = preview
+            }.onFailure { err ->
+                _pendingBackupPreview.value = null
+                showBanner(formatBackupFailureMessage(err), isError = true)
+            }
+        }
+    }
+
+    fun dismissBackupPreview() {
+        _pendingBackupPreview.value = null
+    }
+
+    fun confirmRestoreBackup(uri: Uri) {
+        launchSingleFlight("restore_backup") {
+            _isRestoringBackup.value = true
+            try {
+                val raw = readBackupJsonBounded(uri)
+                val bundle = json.decodeFromString<YearOsBackupBundle>(raw)
+                repository.restoreFromBackup(bundle)
+                _liveFocusRemainingSeconds.value = null
+                _isJournalUnlocked.value = false
+                _pendingBackupPreview.value = null
+                val reminderResult = runCatching { syncRemindersFromPrefs() }
+                if (reminderResult.isSuccess) {
+                    showBanner("Backup restored locally")
+                } else {
+                    showBanner("Data restored, but reminder scheduling failed. Review Notifications.", isError = true)
+                }
+            } catch (err: Throwable) {
+                showBanner(formatBackupFailureMessage(err), isError = true)
+            } finally {
+                _isRestoringBackup.value = false
+            }
         }
     }
 
@@ -916,12 +1383,17 @@ class YearOsViewModel(
                 withContext(Dispatchers.IO) {
                     getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(text.toByteArray(Charsets.UTF_8))
-                    } ?: error("Unable to open output stream")
+                    } ?: throw BackupIoException("Unable to open destination file for writing")
                 }
             }.onSuccess {
                 showBanner("Local JSON backup saved")
-            }.onFailure {
-                showBanner("Backup failed: ${it.localizedMessage}", isError = true)
+            }.onFailure { err ->
+                val msg = when (err) {
+                    is SecurityException -> "Permission denied saving backup file."
+                    is IOException -> "Storage write failed: ${err.localizedMessage ?: "insufficient space"}"
+                    else -> "Backup failed: ${err.localizedMessage}"
+                }
+                showBanner(msg, isError = true)
             }
         }
     }
@@ -933,36 +1405,17 @@ class YearOsViewModel(
                 withContext(Dispatchers.IO) {
                     getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(markdown.toByteArray(Charsets.UTF_8))
-                    } ?: error("Unable to open output stream")
+                    } ?: throw BackupIoException("Unable to open destination file for writing")
                 }
             }.onSuccess {
                 showBanner("Markdown archive exported")
-            }.onFailure {
-                showBanner("Export failed: ${it.localizedMessage}", isError = true)
+            }.onFailure { err ->
+                showBanner("Export failed: ${err.localizedMessage}", isError = true)
             }
         }
     }
 
-    fun restoreBackupFromUri(uri: Uri) {
-        launchSingleFlight("restore_backup") {
-            runCatching {
-                val raw = withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
-                        input.bufferedReader(Charsets.UTF_8).readText()
-                    } ?: error("Unable to read backup file")
-                }
-                val bundle = json.decodeFromString<YearOsBackupBundle>(raw)
-                repository.restoreFromBackup(bundle)
-                _liveFocusRemainingSeconds.value = null
-                _isJournalUnlocked.value = false
-                syncRemindersFromPrefs()
-            }.onSuccess {
-                showBanner("Backup restored locally")
-            }.onFailure {
-                showBanner("Invalid backup file: ${it.localizedMessage}", isError = true)
-            }
-        }
-    }
+    fun restoreBackupFromUri(uri: Uri) = confirmRestoreBackup(uri)
 
     fun deleteAllLocalData(onCleared: () -> Unit = {}) {
         launchSingleFlight("delete_all") {
@@ -977,6 +1430,7 @@ class YearOsViewModel(
             )
             _liveFocusRemainingSeconds.value = null
             _isJournalUnlocked.value = false
+            _pendingBackupPreview.value = null
             repository.deleteAllLocalData()
             showBanner("All local data erased")
             onCleared()

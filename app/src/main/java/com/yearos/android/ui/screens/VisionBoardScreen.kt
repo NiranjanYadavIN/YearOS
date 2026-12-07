@@ -1,10 +1,12 @@
 package com.yearos.android.ui.screens
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -48,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +69,8 @@ import com.yearos.android.ui.components.YearOsConfirmationDialog
 import com.yearos.android.ui.components.YearOsContextualHeader
 import com.yearos.android.ui.components.YearOsDatePickerDialog
 import com.yearos.android.ui.components.YearOsEmptyState
-import com.yearos.android.ui.components.YearOsPillChip
+import com.yearos.android.ui.components.YearOsFeedbackBanner
+import com.yearos.android.ui.components.YearOsGoalSelectorField
 import com.yearos.android.ui.components.YearOsTonalBanner
 import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.YearOsRadius
@@ -73,6 +78,13 @@ import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
 import java.io.File
 import java.util.UUID
+
+private const val MAX_VISION_IMAGE_BYTES = 20L * 1024L * 1024L
+
+private sealed interface VisionImageCopyResult {
+    data class Success(val uri: String) : VisionImageCopyResult
+    data class Error(val message: String) : VisionImageCopyResult
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -89,24 +101,42 @@ fun VisionBoardScreen(
         linkedGoalId: Long?,
         targetYear: Int,
     ) -> Unit,
+    onSaveVisionItemWithResult: (
+        (
+            title: String,
+            subtitle: String,
+            quoteText: String,
+            imageUri: String,
+            targetDateIso: String,
+            linkedGoalId: Long?,
+            targetYear: Int,
+            onResult: (Boolean, String?) -> Unit,
+        ) -> Unit
+    )? = null,
     onUpdateVisionImage: (VisionItemEntity, String) -> Unit = { _, _ -> },
     onDeleteVisionItem: (Long) -> Unit,
 ) {
     val ext = LocalYearOsColors.current
     val context = LocalContext.current
-    var showAddDialog by remember { mutableStateOf(false) }
-    var deleteCandidateId by remember { mutableStateOf<Long?>(null) }
-    var reselectTargetItem by remember { mutableStateOf<VisionItemEntity?>(null) }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var deleteCandidateId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var reselectTargetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var reselectErrorMsg by rememberSaveable { mutableStateOf<String?>(null) }
 
     val reselectPhotoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { pickedUri ->
-        val item = reselectTargetItem
-        reselectTargetItem = null
+        val item = reselectTargetId?.let { id -> state.visionItems.firstOrNull { it.id == id } }
+        reselectTargetId = null
         if (pickedUri != null && item != null) {
-            val copiedUri = copyImageToInternalStorage(context, pickedUri)
-            if (!copiedUri.isNullOrBlank()) {
-                onUpdateVisionImage(item, copiedUri)
+            when (val res = validateAndCopyImageToInternalStorage(context, pickedUri)) {
+                is VisionImageCopyResult.Success -> {
+                    reselectErrorMsg = null
+                    onUpdateVisionImage(item, res.uri)
+                }
+                is VisionImageCopyResult.Error -> {
+                    reselectErrorMsg = res.message
+                }
             }
         }
     }
@@ -158,6 +188,15 @@ fun VisionBoardScreen(
                 .padding(bottom = YearOsSpacing.Xl),
             verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Lg),
         ) {
+            if (!reselectErrorMsg.isNullOrBlank()) {
+                YearOsFeedbackBanner(
+                    visible = true,
+                    message = reselectErrorMsg.orEmpty(),
+                    isError = true,
+                    onDismiss = { reselectErrorMsg = null },
+                )
+            }
+
             if (yearItems.isEmpty()) {
                 YearOsEmptyState(
                     icon = Icons.Rounded.AutoAwesome,
@@ -168,7 +207,7 @@ fun VisionBoardScreen(
                 )
             } else {
                 yearItems.forEach { item ->
-                    val linkedGoal = state.goals.firstOrNull { it.id == item.linkedGoalId }
+                    val linkedGoal = state.allGoals.firstOrNull { it.id == item.linkedGoalId }
                     if (item.quoteText.isNotBlank() && item.imageUri.isBlank()) {
                         YearOsTonalBanner {
                             Row(
@@ -179,12 +218,14 @@ fun VisionBoardScreen(
                                 Text(
                                     text = "\"${item.quoteText}\"",
                                     style = MaterialTheme.typography.titleLarge.copy(fontStyle = FontStyle.Italic),
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.weight(1f),
                                 )
                                 IconButton(
                                     onClick = { deleteCandidateId = item.id },
-                                    modifier = Modifier.size(48.dp),
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("vision_delete_${item.id}"),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.DeleteOutline,
@@ -200,6 +241,28 @@ fun VisionBoardScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
+                            }
+                            if (linkedGoal != null || item.targetDateIso.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                                    verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                                ) {
+                                    if (linkedGoal != null) {
+                                        VisionMetadataBadge(
+                                            text = if (linkedGoal.isArchived) {
+                                                "Goal: ${linkedGoal.title} (Archived)"
+                                            } else {
+                                                "Goal: ${linkedGoal.title}"
+                                            },
+                                        )
+                                    }
+                                    if (item.targetDateIso.isNotBlank()) {
+                                        VisionMetadataBadge(
+                                            text = CalendarEngine.formatShortMonthDayYear(item.targetDateIso),
+                                        )
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -239,13 +302,16 @@ fun VisionBoardScreen(
                                             Spacer(modifier = Modifier.height(YearOsSpacing.Xs))
                                             OutlinedButton(
                                                 onClick = {
-                                                    reselectTargetItem = item
+                                                    reselectTargetId = item.id
+                                                    reselectErrorMsg = null
                                                     reselectPhotoLauncher.launch(
                                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                                     )
                                                 },
                                                 shape = RoundedCornerShape(YearOsRadius.Full),
-                                                modifier = Modifier.testTag("vision_reselect_photo_${item.id}"),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("vision_reselect_photo_${item.id}"),
                                             ) {
                                                 Text("Re-select photo")
                                             }
@@ -293,7 +359,9 @@ fun VisionBoardScreen(
                                 }
                                 IconButton(
                                     onClick = { deleteCandidateId = item.id },
-                                    modifier = Modifier.size(48.dp),
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("vision_delete_${item.id}"),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.DeleteOutline,
@@ -309,17 +377,17 @@ fun VisionBoardScreen(
                                     verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
                                 ) {
                                     if (linkedGoal != null) {
-                                        YearOsPillChip(
-                                            label = "Goal: ${linkedGoal.title}",
-                                            selected = false,
-                                            onClick = {},
+                                        VisionMetadataBadge(
+                                            text = if (linkedGoal.isArchived) {
+                                                "Goal: ${linkedGoal.title} (Archived)"
+                                            } else {
+                                                "Goal: ${linkedGoal.title}"
+                                            },
                                         )
                                     }
                                     if (item.targetDateIso.isNotBlank()) {
-                                        YearOsPillChip(
-                                            label = CalendarEngine.formatShortMonthDayYear(item.targetDateIso),
-                                            selected = false,
-                                            onClick = {},
+                                        VisionMetadataBadge(
+                                            text = CalendarEngine.formatShortMonthDayYear(item.targetDateIso),
                                         )
                                     }
                                 }
@@ -332,25 +400,35 @@ fun VisionBoardScreen(
     }
 
     if (showAddDialog) {
-        var title by remember { mutableStateOf("") }
-        var subtitle by remember { mutableStateOf("") }
-        var quoteText by remember { mutableStateOf("") }
-        var targetDateIso by remember { mutableStateOf("${state.currentYear}-12-31") }
-        var localImageUri by remember { mutableStateOf("") }
-        var linkedGoalId by remember { mutableStateOf<Long?>(null) }
-        var errorMsg by remember { mutableStateOf<String?>(null) }
+        var title by rememberSaveable { mutableStateOf("") }
+        var subtitle by rememberSaveable { mutableStateOf("") }
+        var quoteText by rememberSaveable { mutableStateOf("") }
+        var targetDateIso by rememberSaveable { mutableStateOf("${state.currentYear}-12-31") }
+        var localImageUri by rememberSaveable { mutableStateOf("") }
+        var linkedGoalId by rememberSaveable { mutableStateOf<Long?>(null) }
+        var errorMsg by rememberSaveable { mutableStateOf<String?>(null) }
+        var isSaving by remember { mutableStateOf(false) }
         var showVisionDatePicker by remember { mutableStateOf(false) }
 
         val photoPicker = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.PickVisualMedia(),
         ) { pickedUri ->
             if (pickedUri != null) {
-                localImageUri = copyImageToInternalStorage(context, pickedUri).orEmpty()
+                when (val res = validateAndCopyImageToInternalStorage(context, pickedUri)) {
+                    is VisionImageCopyResult.Success -> {
+                        localImageUri = res.uri
+                        errorMsg = null
+                    }
+                    is VisionImageCopyResult.Error -> {
+                        localImageUri = ""
+                        errorMsg = res.message
+                    }
+                }
             }
         }
 
         AlertDialog(
-            onDismissRequest = { showAddDialog = false },
+            onDismissRequest = { if (!isSaving) showAddDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("Add to Vision Board", style = MaterialTheme.typography.titleLarge) },
             text = {
@@ -360,13 +438,16 @@ fun VisionBoardScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            photoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                            )
+                            if (!isSaving) {
+                                photoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            }
                         },
                         shape = RoundedCornerShape(YearOsRadius.Full),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .testTag("vision_pick_photo_button"),
                     ) {
                         Icon(imageVector = Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -425,40 +506,33 @@ fun VisionBoardScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (state.goals.isNotEmpty()) {
-                        Text(
-                            text = "Link to goal",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    if (state.allGoals.isNotEmpty()) {
+                        YearOsGoalSelectorField(
+                            goals = state.allGoals,
+                            selectedGoalId = linkedGoalId,
+                            onSelectGoal = { linkedGoalId = it },
+                            label = "Link to goal (optional)",
                         )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                            verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
-                        ) {
-                            YearOsPillChip(
-                                label = "None",
-                                selected = linkedGoalId == null,
-                                onClick = { linkedGoalId = null },
-                            )
-                            state.goals.take(4).forEach { goal ->
-                                YearOsPillChip(
-                                    label = goal.title,
-                                    selected = linkedGoalId == goal.id,
-                                    onClick = { linkedGoalId = goal.id },
-                                )
-                            }
-                        }
                     }
                     if (errorMsg != null) {
-                        Text(errorMsg!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = errorMsg!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("vision_dialog_error"),
+                        )
                     }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDialog = false }) { Text("Cancel") }
+                TextButton(
+                    onClick = { if (!isSaving) showAddDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("Cancel") }
             },
             confirmButton = {
                 Button(
+                    enabled = !isSaving,
                     onClick = {
                         val normalizedDate =
                             if (targetDateIso.isBlank()) "" else CalendarEngine.normalizeDateInput(targetDateIso)
@@ -468,23 +542,47 @@ fun VisionBoardScreen(
                             normalizedDate == null ->
                                 errorMsg = "Use YYYY-MM-DD date format."
                             else -> {
-                                onSaveVisionItem(
-                                    title.ifBlank { "Guiding Principle" },
-                                    subtitle,
-                                    quoteText,
-                                    localImageUri,
-                                    normalizedDate,
-                                    linkedGoalId,
-                                    state.currentYear,
-                                )
-                                showAddDialog = false
+                                val finalTitle = title.trim().ifBlank { "Guiding Principle" }
+                                val callbackSave = onSaveVisionItemWithResult
+                                if (callbackSave != null) {
+                                    isSaving = true
+                                    callbackSave(
+                                        finalTitle,
+                                        subtitle.trim(),
+                                        quoteText.trim(),
+                                        localImageUri,
+                                        normalizedDate,
+                                        linkedGoalId,
+                                        state.currentYear,
+                                    ) { ok, msg ->
+                                        isSaving = false
+                                        if (ok) {
+                                            showAddDialog = false
+                                        } else {
+                                            errorMsg = msg ?: "Unable to save vision card."
+                                        }
+                                    }
+                                } else {
+                                    onSaveVisionItem(
+                                        finalTitle,
+                                        subtitle.trim(),
+                                        quoteText.trim(),
+                                        localImageUri,
+                                        normalizedDate,
+                                        linkedGoalId,
+                                        state.currentYear,
+                                    )
+                                    showAddDialog = false
+                                }
                             }
                         }
                     },
                     shape = RoundedCornerShape(YearOsRadius.Full),
-                    modifier = Modifier.testTag("vision_save_button"),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("vision_save_button"),
                 ) {
-                    Text("Save card")
+                    Text(if (isSaving) "Saving..." else "Save card")
                 }
             },
         )
@@ -517,19 +615,68 @@ fun VisionBoardScreen(
     }
 }
 
+@Composable
+private fun VisionMetadataBadge(text: String) {
+    val ext = LocalYearOsColors.current
+    Surface(
+        shape = RoundedCornerShape(YearOsRadius.Full),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, ext.subtleCardBorder),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = YearOsSpacing.Md, vertical = 6.dp),
+        )
+    }
+}
+
 private fun isLocalVisionImageMissing(uriString: String): Boolean {
     if (!uriString.startsWith("file:", ignoreCase = true)) return false
     val path = runCatching { Uri.parse(uriString).path }.getOrNull() ?: return true
-    return !File(path).exists()
+    val file = File(path)
+    return !file.exists() || file.length() <= 0L
 }
 
-private fun copyImageToInternalStorage(context: Context, uri: Uri): String? {
+private fun validateAndCopyImageToInternalStorage(context: Context, uri: Uri): VisionImageCopyResult {
     return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { probe ->
+            BitmapFactory.decodeStream(probe, null, bounds)
+        } ?: return VisionImageCopyResult.Error("Could not read the selected photo.")
+
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return VisionImageCopyResult.Error("Selected file is not a supported image.")
+        }
+
         val dir = File(context.filesDir, "vision").apply { mkdirs() }
         val file = File(dir, "vision_${UUID.randomUUID()}.jpg")
+        var totalCopied = 0L
+        val buffer = ByteArray(16 * 1024)
         context.contentResolver.openInputStream(uri)?.use { input ->
-            file.outputStream().use { output -> input.copyTo(output) }
-        } ?: return null
-        Uri.fromFile(file).toString()
-    }.getOrNull()
+            file.outputStream().use { output ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    totalCopied += read
+                    if (totalCopied > MAX_VISION_IMAGE_BYTES) {
+                        file.delete()
+                        return VisionImageCopyResult.Error("Image is larger than 20 MB limit.")
+                    }
+                    output.write(buffer, 0, read)
+                }
+            }
+        } ?: run {
+            file.delete()
+            return VisionImageCopyResult.Error("Could not copy the selected photo.")
+        }
+        if (totalCopied <= 0L) {
+            file.delete()
+            return VisionImageCopyResult.Error("Selected photo is empty.")
+        }
+        VisionImageCopyResult.Success(Uri.fromFile(file).toString())
+    }.getOrElse {
+        VisionImageCopyResult.Error("Failed to import photo: ${it.localizedMessage ?: "unknown error"}")
+    }
 }

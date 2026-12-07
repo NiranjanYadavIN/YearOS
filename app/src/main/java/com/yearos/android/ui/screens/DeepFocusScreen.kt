@@ -15,7 +15,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -67,6 +70,7 @@ import com.yearos.android.ui.viewmodel.YearOsMainState
 import com.yearos.android.util.rememberYearOsHaptics
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DeepFocusScreen(
     state: YearOsMainState,
@@ -81,16 +85,24 @@ fun DeepFocusScreen(
     val context = LocalContext.current
     val haptics = rememberYearOsHaptics()
     val timer = state.focusTimer
-    var taskDraft by remember { mutableStateOf(timer.activeTaskTitle) }
+    var taskDraft by rememberSaveable { mutableStateOf(timer.activeTaskTitle) }
     var pendingPreset by remember { mutableStateOf<Pair<String, Int>?>(null) }
     var hasPromptedNotificationPermission by rememberSaveable { mutableStateOf(false) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { /* Timer runs independently of permission grant */ }
     LaunchedEffect(timer.activeTaskTitle) {
-        if (taskDraft.isBlank() && timer.activeTaskTitle.isNotBlank()) {
+        if (timer.activeTaskTitle.isNotBlank() && timer.activeTaskTitle != taskDraft) {
             taskDraft = timer.activeTaskTitle
         }
+    }
+    val todayQuickPickTasks = remember(state.tasks, state.taskLogs, state.todayIso) {
+        val logMap = state.taskLogs.associate { (it.taskId to it.dateIso) to it.completed }
+        state.tasks
+            .filter { CalendarEngine.isTaskScheduledForDate(it, state.todayIso) }
+            .filter { !AnalyticsEngine.isTaskCompletedOnDate(it, state.todayIso, logMap) }
+            .sortedByDescending { it.isTopPriority }
+            .take(5)
     }
 
     val mins = timer.remainingSeconds / 60
@@ -172,9 +184,9 @@ fun DeepFocusScreen(
                 )
             }
 
-            // Circular Progress Timer Canvas
+            // Circular Progress Timer Canvas (High-contrast primary ring in both Light & Dark)
             val trackColor = MaterialTheme.colorScheme.surfaceContainerLow
-            val ringColor = if (ext.isDark) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer
+            val ringColor = MaterialTheme.colorScheme.primary
             val innerIndicatorColor = MaterialTheme.colorScheme.primary
 
             Box(
@@ -222,7 +234,7 @@ fun DeepFocusScreen(
                 }
             }
 
-            // Task Label
+            // Task Label & Today's Quick Task Picker
             OutlinedTextField(
                 value = taskDraft,
                 onValueChange = {
@@ -238,6 +250,35 @@ fun DeepFocusScreen(
                     .testTag("focus_task_input"),
             )
 
+            if (todayQuickPickTasks.isNotEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                ) {
+                    Text(
+                        text = "Quick pick from today",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                        verticalArrangement = Arrangement.spacedBy(YearOsSpacing.Xs),
+                    ) {
+                        todayQuickPickTasks.forEach { task ->
+                            YearOsPillChip(
+                                label = task.title,
+                                selected = taskDraft.equals(task.title, ignoreCase = true),
+                                onClick = {
+                                    taskDraft = task.title
+                                    onUpdateTaskTitle(task.title)
+                                },
+                                modifier = Modifier.testTag("focus_quick_pick_${task.id}"),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -251,7 +292,7 @@ fun DeepFocusScreen(
                     shape = RoundedCornerShape(YearOsRadius.Full),
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp)
+                        .heightIn(min = 52.dp)
                         .testTag("focus_reset_button"),
                 ) {
                     Icon(imageVector = Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -279,7 +320,7 @@ fun DeepFocusScreen(
                     ),
                     modifier = Modifier
                         .weight(1.5f)
-                        .height(52.dp)
+                        .heightIn(min = 52.dp)
                         .testTag("focus_start_pause_button"),
                 ) {
                     Icon(
@@ -294,6 +335,13 @@ fun DeepFocusScreen(
                     )
                 }
             }
+
+            Text(
+                text = "Background completion uses WorkManager and may shift slightly under Android battery optimization.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             // Today's Logged Sessions
             YearOsCard {

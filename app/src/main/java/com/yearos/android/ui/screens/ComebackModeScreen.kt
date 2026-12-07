@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +56,7 @@ fun ComebackModeScreen(
     onBack: () -> Unit,
     onToggleTheme: () -> Unit,
     onStartGentleRestart: (selectedMicroSteps: List<String>, enableSoftRamp: Boolean) -> Unit,
+    onStartGentleRestartWithResult: ((selectedMicroSteps: List<String>, enableSoftRamp: Boolean, onResult: (Boolean, String?) -> Unit) -> Unit)? = null,
 ) {
     val ext = LocalYearOsColors.current
     val daysAway = remember(
@@ -86,9 +89,15 @@ fun ComebackModeScreen(
         base.distinct()
     }
 
-    var selectedSteps by remember(defaultSteps) { mutableStateOf(defaultSteps.take(2).toSet()) }
-    var softRampEnabled by remember { mutableStateOf(true) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var selectedStepsCsv by rememberSaveable {
+        mutableStateOf(defaultSteps.take(2).joinToString("||"))
+    }
+    val selectedSteps = remember(selectedStepsCsv) {
+        selectedStepsCsv.split("||").filter { it.isNotBlank() }.toSet()
+    }
+    var softRampEnabled by rememberSaveable { mutableStateOf(true) }
+    var isApplying by remember { mutableStateOf(false) }
+    var errorMsg by rememberSaveable { mutableStateOf<String?>(null) }
 
     val softRampActiveUntil = state.preferences.comebackSoftRampUntilIso
     val isSoftRampActive = softRampActiveUntil.isNotBlank() && softRampActiveUntil >= state.todayIso
@@ -135,14 +144,14 @@ fun ComebackModeScreen(
                             else -> "Return gently anytime"
                         },
                         style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
                 Spacer(modifier = Modifier.height(YearOsSpacing.Sm))
                 Text(
                     text = "Pick tiny 2-minute steps to restart today.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
 
@@ -165,9 +174,11 @@ fun ComebackModeScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
+                                    .heightIn(min = 48.dp)
+                                    .clickable(enabled = !isApplying) {
                                         errorMsg = null
-                                        selectedSteps = if (checked) selectedSteps - step else selectedSteps + step
+                                        val next = if (checked) selectedSteps - step else selectedSteps + step
+                                        selectedStepsCsv = next.joinToString("||")
                                     }
                                     .padding(vertical = YearOsSpacing.Sm)
                                     .testTag("comeback_step_$idx"),
@@ -176,9 +187,11 @@ fun ComebackModeScreen(
                             ) {
                                 Checkbox(
                                     checked = checked,
+                                    enabled = !isApplying,
                                     onCheckedChange = {
                                         errorMsg = null
-                                        selectedSteps = if (checked) selectedSteps - step else selectedSteps + step
+                                        val next = if (checked) selectedSteps - step else selectedSteps + step
+                                        selectedStepsCsv = next.joinToString("||")
                                     },
                                 )
                                 Text(
@@ -206,13 +219,14 @@ fun ComebackModeScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Lighten daily targets for 3 days.",
+                            text = "Pause habit reminder nudges through ${CalendarEngine.formatShortMonthDay(CalendarEngine.addDays(state.todayIso, 2))} so you can ease back in.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(
                         checked = softRampEnabled,
+                        enabled = !isApplying,
                         onCheckedChange = { softRampEnabled = it },
                         modifier = Modifier.testTag("comeback_soft_ramp_switch"),
                     )
@@ -220,17 +234,36 @@ fun ComebackModeScreen(
             }
 
             if (errorMsg != null) {
-                Text(errorMsg!!, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                Text(
+                    text = errorMsg!!,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.testTag("comeback_error"),
+                )
             }
 
             YearOsPrimaryButton(
-                text = "Start gentle restart",
+                text = if (isApplying) "Starting..." else "Start gentle restart",
+                enabled = !isApplying,
                 onClick = {
                     if (selectedSteps.isEmpty()) {
                         errorMsg = "Choose at least one tiny step to add to Today."
                     } else {
-                        onStartGentleRestart(selectedSteps.toList(), softRampEnabled)
-                        onBack()
+                        val withResult = onStartGentleRestartWithResult
+                        if (withResult != null) {
+                            isApplying = true
+                            withResult(selectedSteps.toList(), softRampEnabled) { ok, msg ->
+                                isApplying = false
+                                if (ok) {
+                                    onBack()
+                                } else {
+                                    errorMsg = msg ?: "Unable to start gentle restart."
+                                }
+                            }
+                        } else {
+                            onStartGentleRestart(selectedSteps.toList(), softRampEnabled)
+                            onBack()
+                        }
                     }
                 },
                 modifier = Modifier
