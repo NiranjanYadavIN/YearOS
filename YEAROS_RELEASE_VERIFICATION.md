@@ -1,90 +1,77 @@
 # YearOS Release Verification Report
 
-**Date:** 2026-12-07  
+**Date:** 2026-12-08  
 **Application:** YearOS (`com.yearos.android`, `applicationId = "com.yearos"`, `versionCode = 1`, `versionName = "1.0.0"`, `minSdk = 24`, `compileSdk = 36`, `targetSdk = 36`)  
-**Workspace / VCS State:** Headless container workspace (`/app/applet`); no `.git` metadata directory present in container (baseline audited against `YearOS_MASTER_FIX_AND_UX_AUDIT.md` ref `5ff11c0c1d87a56ec2084ee9d6fb79ee54d817ba`).  
-**Constraints Preserved:** 100% free, offline-first, English (US), zero login/accounts, zero Firebase/backend/ads/tracking, YearOS Fluid UI preserved (**Crystal Glass** `#F5F7F2` / **Obsidian Glass** `#101210` / **Electric Lime** `#C8F76B`), Manrope & JetBrains Mono bundled locally.
+**Workspace / VCS State:** Headless container workspace (`/app/applet`); **no `.git` directory is present in container**, so `git rev-parse HEAD` cannot run here (baseline reference from audit spec: `10abdbb7cd20fc696309df9dc95e79997f70e845`).  
+**Constraints Preserved:** `applicationId = "com.yearos"`, `namespace = "com.yearos.android"`, Room schema v3 (`MIGRATION_1_2`, `MIGRATION_2_3`, `app/schemas/com.yearos.android.data.local.YearOsDatabase/3.json`, `identityHash = "a76aea1e11feb0f8536084196d700f19"`), `signingConfigs` & `debug.keystore*` untouched, 100% free, offline-first, zero ads/login/Firebase/cloud backend, existing Material 3 visual theme preserved (**Crystal Glass** / **Obsidian Glass** / **Electric Lime** `#C8F76B`, local Manrope & JetBrains Mono).  
+**Release-Ready Verdict:** **NO (`BLOCKED` / `NOT VERIFIED`)** — All JVM/Robolectric regression + fault-injection gates (`73/73`), `:app:lintDebug`, `:app:assembleDebug`, `:app:compileReleaseKotlin`, `:app:minifyReleaseWithR8`, and `:app:lintVitalRelease` **PASSED**, while signed release packaging (`my-upload-key.jks`) is **`BLOCKED`** and all real-device / emulator UI, biometric, notification, IME, TalkBack, and GPU pacing gates remain **`NOT VERIFIED`**.
 
 ---
 
-## 1. Executed Build, Lint & Test Commands (Exact Results)
+## 1. Executed Build, Lint & Test Commands (Exact Outcomes)
 
-| Check | Command Executed | Exit Code | Outcome & Details |
-|---|---|---|---|
-| **Offline Unit & Robolectric Suite** | `JAVA_TOOL_OPTIONS="-Duser.home=/home/appuser -Drobolectric.offline=true -Drobolectric.dependency.dir=/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7" gradle :app:testDebugUnitTest --console=plain` | `0` | **PASSED — 60 / 60 tests passing** (0 failures, 0 errors, 0 skipped) across 8 classes after final source edit. |
-| **Android Lint (Debug)** | `gradle :app:lintDebug --console=plain` | `0` | **PASSED — 0 errors**, 56 non-blocking warnings (`DefaultLocale` formatting hints, AGP/dependency version notices, unused template colors). |
-| **Debug APK Assembly** | `gradle :app:assembleDebug --console=plain` | `0` | **PASSED** — generated `app/build/outputs/apk/debug/app-debug.apk` (`21M`). |
-| **Release Kotlin, R8 & LintVital** | `gradle :app:compileReleaseKotlin :app:minifyReleaseWithR8 --console=plain` (and `:app:lintVitalRelease`) | `0` | **PASSED** — Release Kotlin compilation, ProGuard/R8 shrinking + resource optimization, ART profile compilation, and `lintVitalRelease` all passed cleanly. |
-| **Release APK Packaging** | `gradle :app:assembleRelease --console=plain` | `1` (at `:app:packageRelease`) | **BLOCKED BY MISSING KEYSTORE (EXPECTED)** — Fails only at `:app:packageRelease` because `KEYSTORE_PATH` / `/app/applet/my-upload-key.jks` is intentionally not bundled in the workspace. Signing config in `app/build.gradle.kts` preserved untouched. |
-| **Connected Instrumented Tests** | `connectedDebugAndroidTest` | Not run | **NOT VERIFIED** — No Android emulator or ADB-connected device exists in this container. |
+| Check | Exact Command Executed | Exit Code | Status | Exact Output & Artifact Paths |
+|---|---|---|---|---|
+| **Offline Unit, Compose & Fault-Injection Suite** | `JAVA_TOOL_OPTIONS="-Duser.home=/home/appuser -Drobolectric.offline=true -Drobolectric.dependency.dir=/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7" gradle :app:testDebugUnitTest --rerun --console=plain` | `0` | **FIXED AND TESTED** | **PASSED — 73 / 73 tests passed** (0 failures, 0 errors, 0 skipped across 10 test classes). XML results in `app/build/test-results/testDebugUnitTest/`. |
+| **Android Lint (Debug)** | `gradle :app:lintDebug --console=plain` | `0` | **FIXED AND TESTED** | **PASSED — 0 errors, 56 warnings** (locale hints, obsolete dependency/AGP template notices, unused template colors). Report at `app/build/reports/lint-results-debug.html`. |
+| **Debug APK Assembly** | `gradle :app:assembleDebug --console=plain` | `0` | **FIXED AND TESTED** | **PASSED** — Artifact: `app/build/outputs/apk/debug/app-debug.apk` (`21M`). |
+| **Release Kotlin, R8 Minification & LintVital** | `gradle :app:compileReleaseKotlin :app:minifyReleaseWithR8 :app:lintVitalRelease --console=plain` | `0` | **FIXED AND TESTED** | **PASSED** — R8 shrinker + ART profile + `lintVitalRelease` clean. R8 artifacts in `app/build/outputs/mapping/release/` (`mapping.txt` = `54M`, `configuration.txt` = `35K`, `resources.txt` = `162K`, `seeds.txt` = `391K`, `usage.txt` = `4.9M`). |
+| **Signed Release App Bundle (`bundleRelease`)** | `gradle :app:bundleRelease --console=plain` | `1` | **BLOCKED** | `:app:packageReleaseBundle` succeeded; failed at `:app:signReleaseBundle` because `/app/applet/my-upload-key.jks` (`KEYSTORE_PATH` / `STORE_PASSWORD` / `KEY_PASSWORD`) is intentionally absent from container. No signed `.aab` emitted. |
+| **Signed Release APK (`assembleRelease`)** | `gradle :app:assembleRelease --console=plain` | `1` | **BLOCKED** | Resource shrinking & ART profile succeeded; failed at `:app:packageRelease` because `/app/applet/my-upload-key.jks` is absent from container. |
+| **Connected Instrumentation (`connectedDebugAndroidTest`)** | Not run (container has no ADB/emulator) | N/A | **NOT VERIFIED** | Requires local Android emulator or physical device. |
 
-### Breakdown of Automated Test Suite (60 / 60 Passed)
+### Per-Class Test Breakdown (**73 / 73 Passed**)
 1. `com.yearos.android.AnalyticsEngineTest`: **9** passed, 0 failed, 0 skipped
 2. `com.yearos.android.CalendarEngineTest`: **5** passed, 0 failed, 0 skipped
 3. `com.yearos.android.YearOsDataSafetyTest`: **6** passed, 0 failed, 0 skipped
 4. `com.yearos.android.YearOsDomainContrastTest`: **6** passed, 0 failed, 0 skipped
 5. `com.yearos.android.YearOsGuidanceUiTest`: **3** passed, 0 failed, 0 skipped
 6. `com.yearos.android.YearOsP1UiRegressionTest`: **4** passed, 0 failed, 0 skipped
-7. `com.yearos.android.YearOsRobolectricTest`: **20** passed, 0 failed, 0 skipped
-8. `com.yearos.android.YearOsUiAuditRegressionTest`: **7** passed, 0 failed, 0 skipped
+7. `com.yearos.android.YearOsRestoreAndImageFaultTest` (**New REG-01 / REG-02 / REG-06 + Large Dataset Suite**): **7** passed, 0 failed, 0 skipped
+   - `reg01RestoreRollsBackCompletelyAtEveryPreCommitFaultAndCompletesAtPostPrefsFault`
+   - `reg01SimulatedProcessCrashAtEachCheckpointReconcilesCleanlyOnStartup`
+   - `reg01FailedRollbackPreservesBackupCopyAndRecoversOnNextReconcileAndHandlesCancellationAndRepeats`
+   - `reg01ConcurrentWorkerAndRestoreAndPostCommitReminderFailureBehaveSafely`
+   - `reg02RejectsInvalidTruncatedUnsupportedAndOversizedImagesBeforeMutation`
+   - `reg06BindsRestoreConfirmationStrictlyToImmutableStagedPayloadAndToken`
+   - `largeDatasetBackupRoundTripAndAnalyticsPerformanceSmokeTest` (`250` goals, `600` tasks, `800` journals round-trip + `AnalyticsEngine.calculateInsights` verified well under `<15s` cap)
+8. `com.yearos.android.YearOsRobolectricTest`: **20** passed, 0 failed, 0 skipped
+9. `com.yearos.android.YearOsStateAndDraftFaultTest` (**New REG-03 / REG-04 / REG-05 / DailyPlanner Clock Suite**): **6** passed, 0 failed, 0 skipped
+   - `reg03OnboardingSetupIsIdempotentAcrossInjectedFailuresRestartsAndReminderErrors`
+   - `reg03OnboardingComposeScreenBlocksNavigationOnFailureAndAllowsRetry`
+   - `reg04FreshTransactionalGoalMilestoneHabitCapsuleAndVisionUpdatesPreventStaleOverwrites`
+   - `reg05HandlesCleanupFailuresIdempotentlyReconcilesOnRestartAndProtectsLockedDrafts`
+   - `reg05PreservesDraftWhenRealRoomInsertFails`
+   - `section3DailyPlannerRefreshesMinuteClockOnResumeAndLeapYearDatesWork`
+10. `com.yearos.android.YearOsUiAuditRegressionTest`: **7** passed, 0 failed, 0 skipped
 
 ---
 
-## 2. Summary of Key Modified & Added Artifacts
+## 2. Regression & Security Changes Verified (`REG-01`–`REG-06`)
 
-### Core Architecture, Data & Background
-- **Room v3 & Schema Export (`LOG-01`, `LOG-05`, `LOG-06`, `NEW-03`, `NEW-10`):**
-  - `app/build.gradle.kts` (`room.schemaLocation` configured), `app/schemas/com.yearos.android.data.local.YearOsDatabase/3.json` (exported schema JSON, `identityHash = a76aea1e11feb0f8536084196d700f19`).
-  - `Entities.kt`, `YearOsDao.kt`, `YearOsDatabase.kt`: Added `HabitEntity.startDateIso` and `FocusSessionEntity.sessionId` unique index via non-destructive `MIGRATION_1_2` and `MIGRATION_2_3`.
-  - `YearOsRepository.kt`: Transactional `toggleTask` / `toggleHabitForDate`, Room-first idempotent `completeFocusTimerSession`, portable v2 backup bundle with embedded bounded vision images, pre-mutation validation, temp staging, and full rollback on failure.
-  - `UserPreferencesRepository.kt`, `YearOsViewModel.kt`: Durable DataStore drafts (`journalDraft`, `capsuleDraft`, per-quarter `resetDrafts`, per-date `plannerQuickNoteDrafts`), per-key `Mutex` toggle serialization, Undo action support, staged `BackupPreviewState`, `runCatching` failure boundaries, and `ON_RESUME`/timer-only loops.
-  - `ReminderWorkers.kt`: `FocusTimerWorker` completion gating + explicit SDK 33+ `POST_NOTIFICATIONS` permission check and `SecurityException` protection (`:app:lintDebug` clean).
-
-### Domain & Theme / Contrast (`LOG-03`, `LOG-04`, `UX-05`, `UX-29`, `UX-31`, `NEW-05`, `NEW-06`)
-- `CalendarEngine.kt`: Full interval + overnight `[startMin, endMin)` overlap/active-now helpers and complete multi-source `availableYears`.
-- `AnalyticsEngine.kt`: Contiguous 30-day chart buckets matching period total (`LOG-03`), elapsed-pace `GoalPaceStatus` (`LOG-04`), and `HabitEntity.startDateIso`-aware consistency (`NEW-03`).
-- `Color.kt`, `Theme.kt`: Added root `Surface`/`LocalContentColor` scoping in `YearOsAppShell`, separated `DarkSurfaceContainer` (`#282D28`) from `DarkSurface` (`#1E211E`), darkened Light progress fills/tracks, refreshed `reducedMotion` on `ON_RESUME`, and fixed `YearOsTonalBanner` colors.
-
-### UI Components & All 21 Feature Screens (`UX-01`–`UX-38`, `NEW-01`–`NEW-09`, Section 6)
-- `YearOsComponents.kt`, `YearOsGoalSelector.kt`, `YearOsGuidanceComponents.kt`: Searchable goal selector supporting archived linked goals + `None`, Spotlight Coach Marks overlay (Back/Next/Finish/Skip), Universal Quick Add sheet (Task/Habit/Goal/locked Journal), minimum-48dp scaled buttons & nav bar, Undo banner, and scrollable/IME-padded modals.
-- `YearOsNavigation.kt` & Screens (`OnboardingScreen`, `TodayDashboardScreen`, `GoalsScreen`, `GoalDetailsScreen`, `HabitTrackerScreen`, `HabitEditorScreen`, `DailyPlannerScreen`, `TaskEditorScreen`, `DeepFocusScreen`, `YearInPixelsScreen`, `InsightsScreen`, `LifeBalanceScreen`, `PersonalJournalScreen`, `VisionBoardScreen`, `NinetyDayResetScreen`, `ComebackModeScreen`, `FutureSelfScreen`, `YearWrappedScreen`, `ProfileSettingsScreen`, `NotificationPreferencesScreen`, `PrivacyDataScreen`): All P0/P1/P2 fixes reconciled cleanly (`LazyColumn` virtualization, Month Zoom `>=48dp` grid, biometric lock disable guard + fail-closed lock guidance, restore preview confirmation, strict quarterly momentum + search/sort/overdue banner, edit Journal entries, Replay Quick Tour).
-
-### New Regression Tests Added
-- `app/src/test/java/com/yearos/android/YearOsDomainContrastTest.kt`
-- `app/src/test/java/com/yearos/android/YearOsDataSafetyTest.kt`
-- `app/src/test/java/com/yearos/android/YearOsUiAuditRegressionTest.kt`
-- `app/src/test/java/com/yearos/android/YearOsGuidanceUiTest.kt`
-- `app/src/test/java/com/yearos/android/YearOsP1UiRegressionTest.kt`
+- **`REG-01` (`FIXED AND TESTED`):** `BackupRecoveryCoordinator.kt` + `YearOsRepository.kt` + `ReminderWorkers.kt` + `UserPreferencesRepository.kt` coordinate Room DB, `vision` directory swap, DataStore snapshot, and focus timer via a durable recovery journal (`restore_recovery/recovery_state.json`) and pre-restore snapshot (`pre_restore_<id>.json`). Fault hooks tested failure/rollback across all 10 pre-commit points, post-prefs forward cleanup, `SimulatedCrashException` startup reconciliation at every durable checkpoint, failed rollback retry preserving the backup copy, `CancellationException` rollback + rethrow, repeated restores, concurrent `withWorkerCoordinationLock` + `saveGoal`, and ViewModel post-commit reminder failure warning.
+- **`REG-02` (`FIXED AND TESTED`):** `YearOsImageValidator.kt` + `BackupRecoveryCoordinator.kt` + `VisionBoardScreen.kt` enforce magic-byte verification, EOF trailer checks (`FF D9`, `IEND`, RIFF size), positive dimensions (`1..8192px`), `16 MP` max pixel budget, allowed MIME (`image/jpeg`, `image/png`, `image/webp`), single (`750 KB`) / aggregate (`12 MB`) caps, and bounded pixel decode before staging/mutating DB or files.
+- **`REG-03` (`FIXED AND TESTED`):** `UserPreferencesRepository.kt` + `YearOsRepository.kt` + `YearOsViewModel.kt` + `OnboardingScreen.kt` persist onboarding progress with checkpoint tokens/seed IDs, complete onboarding only after requested seed writes finish, retain form state on retry, keep Skip empty, and separate reminder scheduling failure warnings.
+- **`REG-04` (`FIXED AND TESTED`):** `YearOsDao.kt` + `YearOsRepository.kt` + `YearOsViewModel.kt` replace snapshot-based toggles/edits with ID-addressed transactional fresh-row updates (`getGoalOnce`, `getMilestoneOnce`, `getHabitOnce`, `getCapsuleOnce`, `getVisionItemOnce`), preserving unrelated fields (`isArchived`, `isActive`, `title`, `imageUri`) and syncing goal/milestone completion under `withMutationLock`.
+- **`REG-05` (`FIXED AND TESTED`):** `YearOsDao.kt` + `UserPreferencesRepository.kt` + `YearOsRepository.kt` + `YearOsViewModel.kt` + `PersonalJournalScreen.kt` prevent duplicate Journal/Capsule inserts on cleanup failure via content+timestamp submission identity, reconcile pending committed drafts at startup, enforce monotonic `generation` + per-session `draftEpoch` across Journal, Capsule, Reset, and PlannerNote drafts (fixed cross-restart epoch collision), preserve drafts on real SQLite `BEFORE INSERT` failure, and mask locked journal drafts in `uiState`.
+- **`REG-06` (`FIXED AND TESTED`):** `YearOsViewModel.kt` + `YearOsUiModels.kt` + `PrivacyDataScreen.kt` + `YearOsNavigation.kt` replace double-URI reads with immutable staged cache files (`backup_preview/preview_<token>.json`) + `payloadSha256` + single-use `previewToken`; deleted `restoreBackupFromUri` (`grep` confirms `0` occurrences); cleans staged preview files across selection replacement, dismissal, confirmation, `deleteAllLocalData`, and startup `init` (under `backupPreviewMutex`).
 
 ---
 
-## 3. Issue Register Reconciliation Status
+## 3. Code Coverage Matrix Across the 54 Historical & New IDs
 
-All **54** tracked items (`LOG-01`–`LOG-06`, `UX-01`–`UX-38`, `NEW-01`–`NEW-10`) plus Section 6 UX refinements have been implemented and covered in `YEAROS_MASTER_ISSUE_REGISTER.md` with **0 open unresolved code defects**. Items involving OS/hardware behavior (`LOG-02`, `UX-04`, `UX-10`, `UX-23`, `UX-29`, `NEW-01`, `NEW-09`) are explicitly marked as verified in JVM/Robolectric and **NOT VERIFIED** on physical device hardware.
-
----
-
-## 4. Migration, Backup & Security Notes
-
-- **Room Migrations:** `MIGRATION_1_2` (`task_logs` per-date completion table) and `MIGRATION_2_3` (`habits.startDateIso` + `focus_sessions.sessionId` unique index) are non-destructive and verified against synthetic v1 and v2 SQLite databases using exported `3.json`.
-- **Backup Format v2:** Exports portable Base64 vision images (`<=750 KB` per image, `<=12 MB` total embedded image cap) and streams JSON under a `25 MB` safety cap (`formatVersion = 2`), remaining backward-compatible with v1 bundles. Backups are **unencrypted JSON**; `PrivacyDataScreen` warns users before export and requires confirmation + optional pre-restore backup before overwriting live data.
-- **Privacy & Biometrics:** Android cloud Auto Backup remains disabled (`allowBackup="false"` + XML excludes). `BiometricPrompt` + `FLAG_SECURE` + `ON_STOP` / route-exit relock provide UI gating rather than full SQLCipher database encryption, which is disclosed accurately in `PrivacyDataScreen` and `YEAROS_MASTER_ISSUE_REGISTER.md`.
+- **`FIXED AND TESTED` (49 items):** `REG-01`–`REG-06`, `LOG-01`–`LOG-06`, `UX-01`–`UX-11`, `UX-14`, `UX-16`–`UX-20`, `UX-23`–`UX-34`, `UX-36`–`UX-37`, `NEW-03`–`NEW-05`, `NEW-08`, `NEW-10`, `SEC-6` (subject to physical hardware/device exclusions below).
+- **`SOURCE FIX ONLY` (12 items — inspected & compiled cleanly, no isolated single-behavior unit/Compose assertion yet):** `UX-12`, `UX-13`, `UX-15`, `UX-21`, `UX-22`, `UX-35`, `UX-38`, `NEW-01`, `NEW-02`, `NEW-06`, `NEW-07`, `NEW-09` (all 61 tracked IDs across `REG`, `LOG`, `UX`, `NEW`, and `SEC-6` are itemized individually in `YEAROS_MASTER_ISSUE_REGISTER.md`). No item was left open with a broken fix or unexamined bug in its edited paths.
 
 ---
 
-## 5. NOT VERIFIED (Explicit Physical Device / Emulator Gates)
+## 4. Mandatory Hardware, Signing & Real-Device Release Gates (`BLOCKED` / `NOT VERIFIED`)
 
-Because the container provides no Android emulator, physical device, ADB bridge, or Play upload keystore, the following checks remain **NOT VERIFIED** and must be executed before Play Store release:
+The following mandatory gates from Section 4 of `YearOS_FINAL_REGRESSION_AND_RELEASE_AUDIT` could not run inside this headless container and **MUST** pass with captured measurements/screenshots before any Play Store submission:
 
-1. **Live Visual Inspection & Screenshots (`UX-29`):** Rendering `InsightsScreen`, `DeepFocusScreen`, `YearOsTonalBanner`, and all 21 screens on real Light/Dark Android 12–16 GPUs across `320dp` / `360dp` / `411dp` / `600dp` tablet & landscape widths with gesture and 3-button navigation.
-2. **Physical TalkBack Traversal & 200% Display Scaling (`UX-04`, `UX-08`, `UX-09`):** Real TalkBack audio focus navigation across Month Zoom, Charts, Spotlight Coach Marks, and Quick Add.
-3. **Hardware Biometric & Recents Masking (`UX-23`):** Real `BiometricPrompt` fingerprint/PIN flows (including OS lock removal recovery) and visual verification that `FLAG_SECURE` blacks out Recents thumbnails.
-4. **Live Notification Delivery, Reboot & Doze (`LOG-02`, `NEW-01`):** Android 13–16 runtime `POST_NOTIFICATIONS` dialog, real `WorkManager` delivery under Doze/battery optimization, sound/vibration channels, and deep-link routing on cold launch.
-5. **Physical IME Scrolling & GPU Frame Pacing (`UX-10`, `NEW-09`):** Soft-keyboard overlap across form dialogs and actual 60/90/120Hz frame timing under 1,000+ tasks / 500+ goals / 2,000+ journal entries.
-6. **Signed Release Bundle (`bundleRelease` / `packageRelease`):** Final verification and smoke run of an R8-shrunk APK/AAB signed with the real upload keystore (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD`).
-
----
-
-## 6. Release Recommendation
-
-**Conditional Hold Pending Device Smoke Verification:** Code fixes, Room migrations, Backup v2 validation, WCAG contrast checks, `:app:lintDebug`, `:app:minifyReleaseWithR8`, and all **60 / 60** automated JVM & Robolectric tests pass. Do **not** publish to Google Play until the 6 **NOT VERIFIED** device/signing checks above are executed on an emulator or physical Android device with the upload keystore configured.
+1. **Upload Keystore Signing (`BLOCKED`):** Supply `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD` (`my-upload-key.jks`), run `./gradlew :app:bundleRelease :app:assembleRelease`, and smoke-test the R8-shrunk signed AAB/APK (verifying serialization, Room schema v3 upgrade, and biometric prompt under release R8 rules).
+2. **Real-Device Visual & Responsive Matrix (`NOT VERIFIED`):** Capture Light & Dark screenshots on physical/emulator screens (`320dp`, `360dp`, `411dp`, `600dp` tablet, landscape, and font scale up to `200%`), especially `InsightsScreen`, `DeepFocusScreen`, `GoalsScreen`, and `YearOsTonalBanner`, across API `24`–`36` representative devices.
+3. **Physical TalkBack, Reduced Motion & Accessibility (`NOT VERIFIED`):** Full TalkBack audio traversal on `YearInPixelsScreen` Month Zoom, `YearOsFloatingNavBar`, Coach Marks, Universal Quick Add, and `Settings.Global.ANIMATOR_DURATION_SCALE = 0`.
+4. **Physical Biometrics, `FLAG_SECURE` & IME Scrolling (`NOT VERIFIED`):** Hardware `BiometricPrompt` fingerprint/PIN flows, removing OS lock to verify fail-closed recovery, verifying blank/black Recents snapshot under `FLAG_SECURE`, and soft-keyboard scrolling inside dialogs (`NewGoalDialog`, `HabitEditorScreen`, `TaskEditorScreen`, `VisionBoardScreen`).
+5. **Notifications, Doze, Reboot & Photo Picker URIs (`NOT VERIFIED`):** Android 13–16 runtime `POST_NOTIFICATIONS` prompt flow, `WorkManager` delivery under Doze/battery optimization & device reboot, cold-launch notification deep linking, and real third-party Photo Picker URIs (`VisionBoardScreen`).
+6. **GPU Frame Pacing & Startup Telemetry (`NOT VERIFIED`):** Measure actual `60/90/120Hz` frame timing (`dumpsys gfxinfo`) and cold startup under heavy local datasets (e.g. `500+` goals, `1,000+` tasks, `2,000+` journal entries).

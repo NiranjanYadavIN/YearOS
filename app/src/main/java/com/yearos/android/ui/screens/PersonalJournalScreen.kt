@@ -417,7 +417,6 @@ fun PersonalJournalScreen(
                                     if (success) {
                                         contentDraft = ""
                                         gratitudeDraft = ""
-                                        onDraftChanged(selectedMood, promptIdx, "", "")
                                     } else {
                                         validationError = error ?: "Unable to save entry. Draft preserved."
                                     }

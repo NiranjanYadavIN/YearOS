@@ -1,7 +1,5 @@
 package com.yearos.android.ui.screens
 
-import android.content.Context
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -76,15 +74,9 @@ import com.yearos.android.ui.theme.LocalYearOsColors
 import com.yearos.android.ui.theme.YearOsRadius
 import com.yearos.android.ui.theme.YearOsSpacing
 import com.yearos.android.ui.viewmodel.YearOsMainState
+import com.yearos.android.util.PickedVisionImageResult
+import com.yearos.android.util.YearOsImageValidator
 import java.io.File
-import java.util.UUID
-
-private const val MAX_VISION_IMAGE_BYTES = 20L * 1024L * 1024L
-
-private sealed interface VisionImageCopyResult {
-    data class Success(val uri: String) : VisionImageCopyResult
-    data class Error(val message: String) : VisionImageCopyResult
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -129,12 +121,12 @@ fun VisionBoardScreen(
         val item = reselectTargetId?.let { id -> state.visionItems.firstOrNull { it.id == id } }
         reselectTargetId = null
         if (pickedUri != null && item != null) {
-            when (val res = validateAndCopyImageToInternalStorage(context, pickedUri)) {
-                is VisionImageCopyResult.Success -> {
+            when (val res = YearOsImageValidator.validateAndCopyPickedImage(context, pickedUri)) {
+                is PickedVisionImageResult.Success -> {
                     reselectErrorMsg = null
                     onUpdateVisionImage(item, res.uri)
                 }
-                is VisionImageCopyResult.Error -> {
+                is PickedVisionImageResult.Error -> {
                     reselectErrorMsg = res.message
                 }
             }
@@ -414,13 +406,12 @@ fun VisionBoardScreen(
             contract = ActivityResultContracts.PickVisualMedia(),
         ) { pickedUri ->
             if (pickedUri != null) {
-                when (val res = validateAndCopyImageToInternalStorage(context, pickedUri)) {
-                    is VisionImageCopyResult.Success -> {
+                when (val res = YearOsImageValidator.validateAndCopyPickedImage(context, pickedUri)) {
+                    is PickedVisionImageResult.Success -> {
                         localImageUri = res.uri
                         errorMsg = null
                     }
-                    is VisionImageCopyResult.Error -> {
-                        localImageUri = ""
+                    is PickedVisionImageResult.Error -> {
                         errorMsg = res.message
                     }
                 }
@@ -637,46 +628,4 @@ private fun isLocalVisionImageMissing(uriString: String): Boolean {
     val path = runCatching { Uri.parse(uriString).path }.getOrNull() ?: return true
     val file = File(path)
     return !file.exists() || file.length() <= 0L
-}
-
-private fun validateAndCopyImageToInternalStorage(context: Context, uri: Uri): VisionImageCopyResult {
-    return runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { probe ->
-            BitmapFactory.decodeStream(probe, null, bounds)
-        } ?: return VisionImageCopyResult.Error("Could not read the selected photo.")
-
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            return VisionImageCopyResult.Error("Selected file is not a supported image.")
-        }
-
-        val dir = File(context.filesDir, "vision").apply { mkdirs() }
-        val file = File(dir, "vision_${UUID.randomUUID()}.jpg")
-        var totalCopied = 0L
-        val buffer = ByteArray(16 * 1024)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            file.outputStream().use { output ->
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    totalCopied += read
-                    if (totalCopied > MAX_VISION_IMAGE_BYTES) {
-                        file.delete()
-                        return VisionImageCopyResult.Error("Image is larger than 20 MB limit.")
-                    }
-                    output.write(buffer, 0, read)
-                }
-            }
-        } ?: run {
-            file.delete()
-            return VisionImageCopyResult.Error("Could not copy the selected photo.")
-        }
-        if (totalCopied <= 0L) {
-            file.delete()
-            return VisionImageCopyResult.Error("Selected photo is empty.")
-        }
-        VisionImageCopyResult.Success(Uri.fromFile(file).toString())
-    }.getOrElse {
-        VisionImageCopyResult.Error("Failed to import photo: ${it.localizedMessage ?: "unknown error"}")
-    }
 }

@@ -79,6 +79,7 @@ fun PrivacyDataScreen(
     onExportMarkdown: (Uri) -> Unit,
     onInspectBackup: (Uri) -> Unit,
     onConfirmRestoreBackup: (Uri) -> Unit,
+    onConfirmRestoreBackupWithToken: ((String) -> Unit)? = null,
     onDismissBackupPreview: () -> Unit,
     onDeleteAllData: () -> Unit,
 ) {
@@ -454,7 +455,10 @@ fun PrivacyDataScreen(
             confirmButton = {
                 OutlinedButton(
                     enabled = !state.isRestoringBackup,
-                    onClick = { onConfirmRestoreBackup(preview.sourceUri) },
+                    onClick = {
+                        onConfirmRestoreBackupWithToken?.invoke(preview.previewToken)
+                            ?: onConfirmRestoreBackup(preview.sourceUri)
+                    },
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
                     shape = RoundedCornerShape(YearOsRadius.Full),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),

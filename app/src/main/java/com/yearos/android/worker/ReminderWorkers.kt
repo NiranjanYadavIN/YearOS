@@ -189,114 +189,142 @@ class DailyReminderWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
+    private data class PendingReminderNotification(
+        val notificationId: Int,
+        val title: String,
+        val body: String,
+        val destination: String,
+        val actionLabel: String,
+    )
+
     override suspend fun doWork(): Result {
         val kind = inputData.getString(KEY_KIND) ?: KIND_MORNING
-        val prefsRepo = UserPreferencesRepository(applicationContext)
-        val prefs = prefsRepo.getPreferencesOnce()
-        val focusState = prefsRepo.focusTimerFlow.first()
+        val app = applicationContext as? YearOsApplication
+        val db = app?.database ?: YearOsDatabase.getInstance(applicationContext)
+        val prefsRepo = app?.preferencesRepository ?: UserPreferencesRepository(applicationContext)
+        val repository = app?.repository ?: YearOsRepository(db, prefsRepo, applicationContext)
 
-        // Respect Deep Focus silence preference
-        if (prefs.silenceDuringFocus && focusState.isRunning) {
-            return Result.success()
+        val pendingNotification: PendingReminderNotification? = repository.withWorkerCoordinationLock {
+            val prefs = prefsRepo.getPreferencesOnce()
+            val focusState = prefsRepo.focusTimerFlow.first()
+
+            // Respect Deep Focus silence preference
+            if (prefs.silenceDuringFocus && focusState.isRunning) {
+                return@withWorkerCoordinationLock null
+            }
+
+            // Respect Comeback Mode 3-day soft ramp for non-essential nudges
+            val today = CalendarEngine.todayIso()
+            if (prefs.comebackSoftRampUntilIso.isNotBlank() && today <= prefs.comebackSoftRampUntilIso) {
+                if (kind == KIND_HABIT) return@withWorkerCoordinationLock null
+            }
+
+            val dao = db.dao()
+            val firstName = prefs.userName.trim().split(" ").firstOrNull().orEmpty()
+            val namePrefix = if (firstName.isNotBlank()) "$firstName, " else ""
+
+            when (kind) {
+                KIND_MORNING -> if (prefs.morningBriefEnabled) {
+                    val scheduledTasks = dao.getAllTasksOnce().filter {
+                        CalendarEngine.isTaskScheduledForDate(it, today)
+                    }
+                    val topCount = scheduledTasks.count { it.isTopPriority }
+                        .let { if (it > 0) it else scheduledTasks.size.coerceAtMost(3) }
+                    val dayLabel = "Day ${CalendarEngine.dayOfYear(today)} of ${CalendarEngine.daysInYear(CalendarEngine.currentYear())}"
+                    val body = if (topCount > 0) {
+                        "${namePrefix}$dayLabel. You have $topCount priority block${if (topCount == 1) "" else "s"} lined up for today."
+                    } else {
+                        "${namePrefix}$dayLabel. Pick up to three calm priorities to own today."
+                    }
+                    PendingReminderNotification(
+                        notificationId = 1001,
+                        title = "Morning brief · YearOS",
+                        body = body,
+                        destination = YearOsNotificationHelper.DEST_TODAY,
+                        actionLabel = "Open Today",
+                    )
+                } else {
+                    null
+                }
+                KIND_EVENING -> if (prefs.eveningReflectionEnabled) {
+                    val completedHabits = dao.getAllHabitLogsOnce().count { it.dateIso == today && it.completed }
+                    val focusMins = dao.getAllFocusSessionsOnce()
+                        .filter { it.dateIso == today && AnalyticsEngine.isDeepFocusSession(it) }
+                        .sumOf { it.durationMinutes }
+                    val summaryBits = buildList {
+                        if (completedHabits > 0) add("$completedHabits habit${if (completedHabits == 1) "" else "s"}")
+                        if (focusMins > 0) add("${focusMins}m focus")
+                    }
+                    val body = if (summaryBits.isNotEmpty()) {
+                        "${namePrefix}today you logged ${summaryBits.joinToString(" and ")}. Take two quiet minutes to reflect."
+                    } else {
+                        "${namePrefix}take two quiet minutes to close out today and log your mood."
+                    }
+                    PendingReminderNotification(
+                        notificationId = 1002,
+                        title = "Evening reflection · YearOS",
+                        body = body,
+                        destination = YearOsNotificationHelper.DEST_JOURNAL,
+                        actionLabel = "Reflect now",
+                    )
+                } else {
+                    null
+                }
+                KIND_HABIT -> if (prefs.habitRemindersEnabled) {
+                    val targetTime = inputData.getString(KEY_TARGET_TIME).orEmpty()
+                    val activeHabits = dao.getAllHabitsOnce().filter { it.isActive }
+                    val completedTodayIds = dao.getAllHabitLogsOnce()
+                        .filter { it.dateIso == today && it.completed }
+                        .map { it.habitId }
+                        .toSet()
+                    val isRestDay = dao.getAllDayNotesOnce()
+                        .firstOrNull { it.dateIso == today }
+                        ?.isRestDay == true
+
+                    val pendingToday = activeHabits.filter { habit ->
+                        CalendarEngine.isHabitScheduledForDate(habit, today) &&
+                            !(habit.restDayProtection && isRestDay) &&
+                            habit.id !in completedTodayIds
+                    }
+                    val relevantPending = if (targetTime.isNotBlank()) {
+                        pendingToday.filter { it.reminderTime == targetTime }
+                    } else {
+                        pendingToday
+                    }
+                    if (relevantPending.isEmpty()) {
+                        null
+                    } else {
+                        val body = if (relevantPending.size == 1) {
+                            "${namePrefix}time for \"${relevantPending.first().title}\"."
+                        } else {
+                            "${namePrefix}${relevantPending.size} habits remaining · Start with \"${relevantPending.first().title}\"."
+                        }
+                        val notifId = if (targetTime.isBlank()) 1003 else 1003 + (targetTime.hashCode() and 0xFF)
+                        PendingReminderNotification(
+                            notificationId = notifId,
+                            title = "Habit rhythm · YearOS",
+                            body = body,
+                            destination = YearOsNotificationHelper.DEST_HABITS,
+                            actionLabel = "Check in",
+                        )
+                    }
+                } else {
+                    null
+                }
+                else -> null
+            }
         }
 
-        // Respect Comeback Mode 3-day soft ramp for non-essential nudges
-        val today = CalendarEngine.todayIso()
-        if (prefs.comebackSoftRampUntilIso.isNotBlank() && today <= prefs.comebackSoftRampUntilIso) {
-            if (kind == KIND_HABIT) return Result.success()
-        }
-
-        val dao = (applicationContext as? YearOsApplication)?.database?.dao()
-            ?: YearOsDatabase.getInstance(applicationContext).dao()
-        val firstName = prefs.userName.trim().split(" ").firstOrNull().orEmpty()
-        val namePrefix = if (firstName.isNotBlank()) "$firstName, " else ""
-
-        when (kind) {
-            KIND_MORNING -> if (prefs.morningBriefEnabled) {
-                val scheduledTasks = dao.getAllTasksOnce().filter {
-                    CalendarEngine.isTaskScheduledForDate(it, today)
-                }
-                val topCount = scheduledTasks.count { it.isTopPriority }.let { if (it > 0) it else scheduledTasks.size.coerceAtMost(3) }
-                val dayLabel = "Day ${CalendarEngine.dayOfYear(today)} of ${CalendarEngine.daysInYear(CalendarEngine.currentYear())}"
-                val body = if (topCount > 0) {
-                    "${namePrefix}$dayLabel. You have $topCount priority block${if (topCount == 1) "" else "s"} lined up for today."
-                } else {
-                    "${namePrefix}$dayLabel. Pick up to three calm priorities to own today."
-                }
-                YearOsNotificationHelper.showNotification(
-                    context = applicationContext,
-                    channelId = YearOsNotificationHelper.CHANNEL_DAILY_RHYTHM,
-                    notificationId = 1001,
-                    title = "Morning brief · YearOS",
-                    body = body,
-                    destination = YearOsNotificationHelper.DEST_TODAY,
-                    actionLabel = "Open Today",
-                )
-            }
-            KIND_EVENING -> if (prefs.eveningReflectionEnabled) {
-                val completedHabits = dao.getAllHabitLogsOnce().count { it.dateIso == today && it.completed }
-                val focusMins = dao.getAllFocusSessionsOnce()
-                    .filter { it.dateIso == today && AnalyticsEngine.isDeepFocusSession(it) }
-                    .sumOf { it.durationMinutes }
-                val summaryBits = buildList {
-                    if (completedHabits > 0) add("$completedHabits habit${if (completedHabits == 1) "" else "s"}")
-                    if (focusMins > 0) add("${focusMins}m focus")
-                }
-                val body = if (summaryBits.isNotEmpty()) {
-                    "${namePrefix}today you logged ${summaryBits.joinToString(" and ")}. Take two quiet minutes to reflect."
-                } else {
-                    "${namePrefix}take two quiet minutes to close out today and log your mood."
-                }
-                YearOsNotificationHelper.showNotification(
-                    context = applicationContext,
-                    channelId = YearOsNotificationHelper.CHANNEL_DAILY_RHYTHM,
-                    notificationId = 1002,
-                    title = "Evening reflection · YearOS",
-                    body = body,
-                    destination = YearOsNotificationHelper.DEST_JOURNAL,
-                    actionLabel = "Reflect now",
-                )
-            }
-            KIND_HABIT -> if (prefs.habitRemindersEnabled) {
-                val targetTime = inputData.getString(KEY_TARGET_TIME).orEmpty()
-                val activeHabits = dao.getAllHabitsOnce().filter { it.isActive }
-                val completedTodayIds = dao.getAllHabitLogsOnce()
-                    .filter { it.dateIso == today && it.completed }
-                    .map { it.habitId }
-                    .toSet()
-                val isRestDay = dao.getAllDayNotesOnce()
-                    .firstOrNull { it.dateIso == today }
-                    ?.isRestDay == true
-
-                val pendingToday = activeHabits.filter { habit ->
-                    CalendarEngine.isHabitScheduledForDate(habit, today) &&
-                        !(habit.restDayProtection && isRestDay) &&
-                        habit.id !in completedTodayIds
-                }
-                val relevantPending = if (targetTime.isNotBlank()) {
-                    pendingToday.filter { it.reminderTime == targetTime }
-                } else {
-                    pendingToday
-                }
-                if (relevantPending.isEmpty()) {
-                    return Result.success()
-                }
-                val body = if (relevantPending.size == 1) {
-                    "${namePrefix}time for \"${relevantPending.first().title}\"."
-                } else {
-                    "${namePrefix}${relevantPending.size} habits remaining · Start with \"${relevantPending.first().title}\"."
-                }
-                val notifId = if (targetTime.isBlank()) 1003 else 1003 + (targetTime.hashCode() and 0xFF)
-                YearOsNotificationHelper.showNotification(
-                    context = applicationContext,
-                    channelId = YearOsNotificationHelper.CHANNEL_DAILY_RHYTHM,
-                    notificationId = notifId,
-                    title = "Habit rhythm · YearOS",
-                    body = body,
-                    destination = YearOsNotificationHelper.DEST_HABITS,
-                    actionLabel = "Check in",
-                )
-            }
+        if (pendingNotification != null) {
+            YearOsNotificationHelper.showNotification(
+                context = applicationContext,
+                channelId = YearOsNotificationHelper.CHANNEL_DAILY_RHYTHM,
+                notificationId = pendingNotification.notificationId,
+                title = pendingNotification.title,
+                body = pendingNotification.body,
+                destination = pendingNotification.destination,
+                actionLabel = pendingNotification.actionLabel,
+            )
         }
         return Result.success()
     }

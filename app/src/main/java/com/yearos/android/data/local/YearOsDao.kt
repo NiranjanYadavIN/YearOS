@@ -57,6 +57,9 @@ interface YearOsDao {
     @Query("SELECT * FROM milestones")
     suspend fun getAllMilestonesOnce(): List<MilestoneEntity>
 
+    @Query("SELECT * FROM milestones WHERE id = :milestoneId LIMIT 1")
+    suspend fun getMilestoneOnce(milestoneId: Long): MilestoneEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMilestone(milestone: MilestoneEntity): Long
 
@@ -160,6 +163,21 @@ interface YearOsDao {
     @Query("SELECT * FROM journal_entries")
     suspend fun getAllJournalEntriesOnce(): List<JournalEntryEntity>
 
+    @Query("SELECT * FROM journal_entries WHERE id = :entryId LIMIT 1")
+    suspend fun getJournalEntryOnce(entryId: Long): JournalEntryEntity?
+
+    @Query(
+        "SELECT * FROM journal_entries WHERE dateIso = :dateIso AND mood = :mood AND promptText = :promptText AND content = :content AND gratitudeNote = :gratitudeNote AND createdAtMillis = :createdAtMillis LIMIT 1",
+    )
+    suspend fun findMatchingJournalEntry(
+        dateIso: String,
+        mood: String,
+        promptText: String,
+        content: String,
+        gratitudeNote: String,
+        createdAtMillis: Long,
+    ): JournalEntryEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertJournalEntry(entry: JournalEntryEntity): Long
 
@@ -198,6 +216,21 @@ interface YearOsDao {
 
     @Query("SELECT * FROM future_capsules")
     suspend fun getAllCapsulesOnce(): List<FutureCapsuleEntity>
+
+    @Query("SELECT * FROM future_capsules WHERE id = :capsuleId LIMIT 1")
+    suspend fun getCapsuleOnce(capsuleId: Long): FutureCapsuleEntity?
+
+    @Query(
+        "SELECT * FROM future_capsules WHERE title = :title AND letterBody = :letterBody AND promise = :promise AND writtenDateIso = :writtenDateIso AND unlockDateIso = :unlockDateIso AND createdAtMillis = :createdAtMillis LIMIT 1",
+    )
+    suspend fun findMatchingCapsule(
+        title: String,
+        letterBody: String,
+        promise: String,
+        writtenDateIso: String,
+        unlockDateIso: String,
+        createdAtMillis: Long,
+    ): FutureCapsuleEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCapsule(capsule: FutureCapsuleEntity): Long

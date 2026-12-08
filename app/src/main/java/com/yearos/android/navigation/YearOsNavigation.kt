@@ -162,6 +162,11 @@ fun YearOsAppShell(
         if (currentDest != null && !currentDest.hasRoute<JournalRoute>()) {
             viewModel.setJournalUnlocked(false)
         }
+        if (currentDest != null && !currentDest.hasRoute<PrivacyDataRoute>() &&
+            state.pendingBackupPreview != null && !state.isRestoringBackup
+        ) {
+            viewModel.dismissBackupPreview()
+        }
     }
 
     val startDest: Any = if (state.preferences.onboardingCompleted) TodayRoute else OnboardingRoute
@@ -230,10 +235,13 @@ fun YearOsAppShell(
                 OnboardingScreen(
                     onToggleTheme = onToggleTheme,
                     onComplete = { name, priorities, goal, habit ->
-                        viewModel.completeOnboarding(name, priorities, goal, habit)
-                        navController.navigate(TodayRoute) {
-                            popUpTo<OnboardingRoute> { inclusive = true }
-                            launchSingleTop = true
+                        viewModel.completeOnboarding(name, priorities, goal, habit) { ok, _ ->
+                            if (ok) {
+                                navController.navigate(TodayRoute) {
+                                    popUpTo<OnboardingRoute> { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
                         }
                     },
                     onCompleteWithResult = { name, priorities, goal, habit, onResult ->
@@ -248,10 +256,13 @@ fun YearOsAppShell(
                         }
                     },
                     onSkip = {
-                        viewModel.completeOnboarding("", emptyList(), "", "")
-                        navController.navigate(TodayRoute) {
-                            popUpTo<OnboardingRoute> { inclusive = true }
-                            launchSingleTop = true
+                        viewModel.completeOnboarding("", emptyList(), "", "") { ok, _ ->
+                            if (ok) {
+                                navController.navigate(TodayRoute) {
+                                    popUpTo<OnboardingRoute> { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
                         }
                     },
                     onSkipWithResult = { onResult ->
@@ -658,7 +669,10 @@ fun YearOsAppShell(
                     onExportJson = { uri -> viewModel.exportJsonToUri(uri) },
                     onExportMarkdown = { uri -> viewModel.exportMarkdownToUri(uri) },
                     onInspectBackup = { uri -> viewModel.inspectBackupFromUri(uri) },
-                    onConfirmRestoreBackup = { uri -> viewModel.confirmRestoreBackup(uri) },
+                    onConfirmRestoreBackup = { _ ->
+                        viewModel.confirmRestoreBackup(state.pendingBackupPreview?.previewToken.orEmpty())
+                    },
+                    onConfirmRestoreBackupWithToken = { token -> viewModel.confirmRestoreBackup(token) },
                     onDismissBackupPreview = { viewModel.dismissBackupPreview() },
                     onDeleteAllData = {
                         viewModel.deleteAllLocalData {

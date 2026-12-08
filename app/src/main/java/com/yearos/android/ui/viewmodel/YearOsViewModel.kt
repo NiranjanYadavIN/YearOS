@@ -37,6 +37,7 @@ import com.yearos.android.ui.theme.ThemeMode
 import com.yearos.android.util.YearOsHaptics
 import com.yearos.android.worker.ReminderScheduler
 import com.yearos.android.worker.YearOsNotificationHelper
+import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -47,6 +48,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -58,11 +60,16 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Calendar
 import java.util.GregorianCalendar
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class YearOsViewModel(
     application: Application,
@@ -76,6 +83,18 @@ class YearOsViewModel(
         encodeDefaults = true
     }
 
+    private data class PendingSubmissionIdentity(
+        val key: String,
+        val createdAtMillis: Long,
+    )
+
+    private data class StagedBackupEntry(
+        val token: String,
+        val file: File,
+        val sha256: String,
+    )
+
+    private val _startupReconciled = MutableStateFlow(false)
     private val _todayIso = MutableStateFlow(CalendarEngine.todayIso())
     private val _statusBanner = MutableStateFlow<Pair<String, Boolean>?>(null)
     private var bannerJob: Job? = null
@@ -89,6 +108,31 @@ class YearOsViewModel(
 
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
     private val toggleMutexes = ConcurrentHashMap<String, Mutex>()
+
+    private val journalDraftMutex = Mutex()
+    private val journalDraftGen = AtomicLong(0L)
+    private val pendingJournalAttempt = AtomicReference<PendingSubmissionIdentity?>(null)
+
+    private val capsuleDraftMutex = Mutex()
+    private val capsuleDraftGen = AtomicLong(0L)
+    private val pendingCapsuleAttempt = AtomicReference<PendingSubmissionIdentity?>(null)
+
+    private val resetDraftMutex = Mutex()
+    private val resetDraftGens = ConcurrentHashMap<String, AtomicLong>()
+
+    private val plannerNoteDraftMutex = Mutex()
+    private val plannerNoteDraftGens = ConcurrentHashMap<String, AtomicLong>()
+    private val draftEpoch = UUID.randomUUID().toString()
+
+    private val activeOnboardingToken = AtomicReference<String?>(null)
+
+    private val backupPreviewMutex = Mutex()
+    private var activeStagedBackup: StagedBackupEntry? = null
+    private val backupPreviewDir: File
+        get() = File(getApplication<Application>().cacheDir, "backup_preview")
+
+    @VisibleForTesting
+    internal var syncRemindersOverride: (suspend () -> Unit)? = null
 
     private inline fun launchSingleFlight(
         key: String,
@@ -150,6 +194,7 @@ class YearOsViewModel(
     )
 
     private data class UiOverlayBundle(
+        val startupReconciled: Boolean,
         val todayIso: String,
         val banner: Pair<String, Boolean>?,
         val journalUnlocked: Boolean,
@@ -240,6 +285,7 @@ class YearOsViewModel(
     }
 
     private val overlayBundleFlow = combine(
+        _startupReconciled,
         _todayIso,
         _statusBanner,
         _isJournalUnlocked,
@@ -249,12 +295,13 @@ class YearOsViewModel(
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         UiOverlayBundle(
-            todayIso = arr[0] as String,
-            banner = arr[1] as Pair<String, Boolean>?,
-            journalUnlocked = arr[2] as Boolean,
-            backupPreview = arr[3] as BackupPreviewState?,
-            isRestoringBackup = arr[4] as Boolean,
-            undoAction = arr[5] as UndoActionState?,
+            startupReconciled = arr[0] as Boolean,
+            todayIso = arr[1] as String,
+            banner = arr[2] as Pair<String, Boolean>?,
+            journalUnlocked = arr[3] as Boolean,
+            backupPreview = arr[4] as BackupPreviewState?,
+            isRestoringBackup = arr[5] as Boolean,
+            undoAction = arr[6] as UndoActionState?,
         )
     }
 
@@ -276,8 +323,13 @@ class YearOsViewModel(
         draftBundleFlow,
         overlayBundleFlow,
     ) { b1, b2, timer, drafts, overlay ->
+        val maskedJournalDraft = if (b1.prefs.biometricJournalLock && !overlay.journalUnlocked) {
+            JournalDraftState()
+        } else {
+            drafts.journalDraft
+        }
         YearOsMainState(
-            isLoading = false,
+            isLoading = !overlay.startupReconciled,
             todayIso = overlay.todayIso,
             currentYear = overlay.todayIso.take(4).toIntOrNull() ?: CalendarEngine.currentYear(),
             preferences = b1.prefs,
@@ -300,7 +352,7 @@ class YearOsViewModel(
             statusBannerMessage = overlay.banner?.first,
             statusBannerIsError = overlay.banner?.second ?: false,
             isJournalUnlocked = overlay.journalUnlocked,
-            journalDraft = drafts.journalDraft,
+            journalDraft = maskedJournalDraft,
             capsuleDraft = drafts.capsuleDraft,
             resetDrafts = drafts.resetDrafts,
             plannerQuickNoteDrafts = drafts.plannerNotes,
@@ -316,6 +368,19 @@ class YearOsViewModel(
 
     init {
         viewModelScope.launch {
+            try {
+                runCatching { repository.reconcilePendingRestoreIfNeeded() }
+                runCatching { reconcilePendingCommittedDrafts() }
+                runCatching {
+                    backupPreviewMutex.withLock {
+                        if (activeStagedBackup == null) {
+                            cleanupStaleBackupPreviewDirLocked()
+                        }
+                    }
+                }
+            } finally {
+                _startupReconciled.value = true
+            }
             runCatching {
                 if (prefsRepo.getPreferencesOnce().onboardingCompleted) {
                     syncRemindersFromPrefs()
@@ -505,71 +570,107 @@ class YearOsViewModel(
         }
     }
 
-    fun updateJournalDraft(mood: String, promptIndex: Int, content: String, gratitude: String) {
-        viewModelScope.launch {
-            runCatching {
-                prefsRepo.saveJournalDraft(
-                    JournalDraftState(
-                        mood = mood,
-                        promptIndex = promptIndex,
-                        content = content,
-                        gratitude = gratitude,
-                    ),
+    private suspend fun reconcilePendingCommittedDrafts() {
+        val jDraft = prefsRepo.journalDraftFlow.first()
+        if (jDraft.pendingCreatedAtMillis > 0L && jDraft.content.isNotBlank()) {
+            if (repository.hasCommittedPendingJournal(jDraft.content, jDraft.gratitude, jDraft.pendingCreatedAtMillis)) {
+                journalDraftMutex.withLock {
+                    prefsRepo.clearJournalDraft(jDraft.generation, jDraft.draftEpoch)
+                }
+            }
+        }
+        val cDraft = prefsRepo.capsuleDraftFlow.first()
+        if (cDraft.pendingCreatedAtMillis > 0L && cDraft.title.isNotBlank() && cDraft.letterBody.isNotBlank()) {
+            if (
+                repository.hasCommittedPendingCapsule(
+                    title = cDraft.title,
+                    letterBody = cDraft.letterBody,
+                    promise = cDraft.promise,
+                    unlockDateIso = cDraft.unlockDateIso,
+                    createdAtMillis = cDraft.pendingCreatedAtMillis,
                 )
+            ) {
+                capsuleDraftMutex.withLock {
+                    prefsRepo.clearCapsuleDraft(cDraft.generation, cDraft.draftEpoch)
+                }
+            }
+        }
+    }
+
+    fun updateJournalDraft(mood: String, promptIndex: Int, content: String, gratitude: String) {
+        val gen = journalDraftGen.incrementAndGet()
+        viewModelScope.launch {
+            journalDraftMutex.withLock {
+                runCatching {
+                    prefsRepo.saveJournalDraft(
+                        JournalDraftState(
+                            mood = mood,
+                            promptIndex = promptIndex,
+                            content = content,
+                            gratitude = gratitude,
+                            generation = gen,
+                            draftEpoch = draftEpoch,
+                        ),
+                    )
+                }
             }
         }
     }
 
     fun updateCapsuleDraft(title: String, letterBody: String, promise: String, unlockDateIso: String) {
+        val gen = capsuleDraftGen.incrementAndGet()
         viewModelScope.launch {
-            runCatching {
-                prefsRepo.saveCapsuleDraft(
-                    FutureCapsuleDraftState(
-                        title = title,
-                        letterBody = letterBody,
-                        promise = promise,
-                        unlockDateIso = unlockDateIso,
-                    ),
-                )
+            capsuleDraftMutex.withLock {
+                runCatching {
+                    prefsRepo.saveCapsuleDraft(
+                        FutureCapsuleDraftState(
+                            title = title,
+                            letterBody = letterBody,
+                            promise = promise,
+                            unlockDateIso = unlockDateIso,
+                            generation = gen,
+                            draftEpoch = draftEpoch,
+                        ),
+                    )
+                }
             }
         }
     }
 
     fun updateResetDraft(quarterKey: String, winsNote: String, letGoNote: String, pillars: List<String>) {
+        val gen = resetDraftGens.computeIfAbsent(quarterKey) { AtomicLong(0L) }.incrementAndGet()
         viewModelScope.launch {
-            runCatching {
-                val updated = uiState.value.resetDrafts.toMutableMap()
-                updated[quarterKey] = QuarterlyResetDraft(
-                    winsNote = winsNote,
-                    letGoNote = letGoNote,
-                    pillars = pillars,
-                )
-                prefsRepo.saveResetDraftsJson(json.encodeToString(updated))
+            resetDraftMutex.withLock {
+                runCatching {
+                    prefsRepo.saveResetDraftForQuarter(
+                        quarterKey = quarterKey,
+                        draft = QuarterlyResetDraft(
+                            winsNote = winsNote,
+                            letGoNote = letGoNote,
+                            pillars = pillars,
+                        ),
+                        generation = gen,
+                        draftEpoch = draftEpoch,
+                    )
+                }
             }
         }
     }
 
     fun updatePlannerQuickNoteDraft(dateIso: String, note: String) {
+        val gen = plannerNoteDraftGens.computeIfAbsent(dateIso) { AtomicLong(0L) }.incrementAndGet()
         viewModelScope.launch {
-            runCatching {
-                val updated = uiState.value.plannerQuickNoteDrafts.toMutableMap()
-                if (note.isEmpty()) {
-                    updated.remove(dateIso)
-                } else {
-                    updated[dateIso] = note
+            plannerNoteDraftMutex.withLock {
+                runCatching {
+                    prefsRepo.savePlannerNoteDraftForDate(
+                        dateIso = dateIso,
+                        note = note,
+                        generation = gen,
+                        draftEpoch = draftEpoch,
+                    )
                 }
-                prefsRepo.savePlannerNotesJson(json.encodeToString(updated))
             }
         }
-    }
-
-    private fun mapPriorityToGoalCategory(priority: String?): String = when {
-        priority.isNullOrBlank() -> "Growth"
-        priority.contains("Health", ignoreCase = true) -> "Health"
-        priority.contains("Career", ignoreCase = true) -> "Career"
-        priority.contains("Finance", ignoreCase = true) -> "Finance"
-        priority.contains("Relationship", ignoreCase = true) -> "Relationships"
-        else -> "Growth"
     }
 
     fun completeOnboarding(
@@ -583,33 +684,24 @@ class YearOsViewModel(
             key = "onboarding",
             onFailure = { onResult(false, it.localizedMessage) },
         ) {
-            prefsRepo.saveOnboarding(userName, priorities)
-            val year = CalendarEngine.currentYear()
-            val goalId = if (firstGoalTitle.isNotBlank()) {
-                repository.saveGoal(
-                    GoalEntity(
-                        title = firstGoalTitle.trim(),
-                        category = mapPriorityToGoalCategory(priorities.firstOrNull()),
-                        targetYear = year,
-                        dueDateIso = "$year-12-31",
-                        whyNote = "Started during $year YearOS setup",
-                    ),
-                )
-            } else {
-                null
-            }
-            if (firstHabitTitle.isNotBlank()) {
-                repository.saveHabit(
-                    HabitEntity(
-                        title = firstHabitTitle.trim(),
-                        timeOfDay = "Morning",
-                        reminderTime = "07:30",
-                        linkedGoalId = goalId,
-                        startDateIso = CalendarEngine.todayIso(),
-                    ),
+            val token = activeOnboardingToken.get()
+                ?: UUID.randomUUID().toString().also { activeOnboardingToken.compareAndSet(null, it) }
+            val setupToken = activeOnboardingToken.get() ?: token
+            repository.completeOnboardingSetup(
+                setupToken = setupToken,
+                userName = userName,
+                priorities = priorities,
+                firstGoalTitle = firstGoalTitle,
+                firstHabitTitle = firstHabitTitle,
+            )
+            activeOnboardingToken.set(null)
+            val reminderResult = runCatching { syncRemindersFromPrefs() }
+            if (reminderResult.isFailure) {
+                showBanner(
+                    "Setup complete, but reminder scheduling failed. Review Notifications.",
+                    isError = true,
                 )
             }
-            runCatching { syncRemindersFromPrefs() }
             onResult(true, null)
         }
     }
@@ -647,20 +739,13 @@ class YearOsViewModel(
             onFailure = { onResult(false, 0L, it.localizedMessage) },
         ) {
             val year = dueDateIso.take(4).toIntOrNull() ?: CalendarEngine.currentYear()
-            val existing = uiState.value.allGoals.firstOrNull { it.id == id }
-            val savedId = repository.saveGoal(
-                GoalEntity(
-                    id = id,
-                    title = title.trim(),
-                    category = category,
-                    targetYear = year,
-                    dueDateIso = dueDateIso.trim(),
-                    whyNote = whyNote.trim(),
-                    isCompleted = existing?.isCompleted ?: false,
-                    completedDateIso = existing?.completedDateIso,
-                    isArchived = existing?.isArchived ?: false,
-                    createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis(),
-                ),
+            val savedId = repository.saveOrUpdateGoalFields(
+                id = id,
+                title = title.trim(),
+                category = category,
+                targetYear = year,
+                dueDateIso = dueDateIso.trim(),
+                whyNote = whyNote.trim(),
             )
             showBanner(if (id == 0L) "Goal created" else "Goal updated")
             onResult(true, savedId, null)
@@ -669,7 +754,7 @@ class YearOsViewModel(
 
     fun archiveGoal(goal: GoalEntity, onDone: () -> Unit = {}) {
         launchSingleFlight("archive_goal_${goal.id}") {
-            repository.archiveGoal(goal)
+            repository.archiveGoal(goal.id)
             showBanner("Goal archived")
             onDone()
         }
@@ -677,7 +762,7 @@ class YearOsViewModel(
 
     fun unarchiveGoal(goal: GoalEntity, onDone: () -> Unit = {}) {
         launchSingleFlight("unarchive_goal_${goal.id}") {
-            repository.unarchiveGoal(goal)
+            repository.unarchiveGoal(goal.id)
             showBanner("Goal restored to active list")
             onDone()
         }
@@ -693,13 +778,7 @@ class YearOsViewModel(
 
     fun toggleGoalComplete(goal: GoalEntity) {
         launchSerialized("goal_complete_${goal.id}") {
-            val next = !goal.isCompleted
-            repository.updateGoal(
-                goal.copy(
-                    isCompleted = next,
-                    completedDateIso = if (next) CalendarEngine.todayIso() else null,
-                ),
-            )
+            repository.toggleGoalComplete(goal.id)
         }
     }
 
@@ -729,7 +808,7 @@ class YearOsViewModel(
 
     fun toggleMilestone(milestone: MilestoneEntity) {
         launchSerialized("milestone_${milestone.id}") {
-            repository.toggleMilestone(milestone)
+            repository.toggleMilestone(milestone.id)
         }
     }
 
@@ -751,7 +830,7 @@ class YearOsViewModel(
 
     fun setHabitActive(habit: HabitEntity, isActive: Boolean) {
         launchSerialized("habit_active_${habit.id}") {
-            repository.setHabitActive(habit, isActive)
+            repository.setHabitActive(habit.id, isActive)
             runCatching { syncRemindersFromPrefs() }
                 .onFailure {
                     showBanner(
@@ -844,13 +923,22 @@ class YearOsViewModel(
         note: String,
         onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
+        val capturedGen = plannerNoteDraftGens[dateIso]?.get() ?: 0L
         launchSingleFlight(
             key = "save_quick_note_$dateIso",
             onFailure = { onResult(false, it.localizedMessage) },
         ) {
             repository.saveQuickNote(dateIso, note)
-            updatePlannerQuickNoteDraft(dateIso, "")
-            showBanner("Quick note saved")
+            val clearResult = runCatching {
+                plannerNoteDraftMutex.withLock {
+                    prefsRepo.clearPlannerNoteDraftForDate(dateIso, capturedGen, draftEpoch)
+                }
+            }
+            if (clearResult.isSuccess) {
+                showBanner("Quick note saved")
+            } else {
+                showBanner("Quick note saved, but draft cleanup failed.", isError = true)
+            }
             onResult(true, null)
         }
     }
@@ -984,25 +1072,68 @@ class YearOsViewModel(
         createdAtMillis: Long = System.currentTimeMillis(),
         onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
+        val capturedGen = journalDraftGen.get()
         launchSingleFlight(
             key = "save_journal_$entryId",
             onFailure = { onResult(false, it.localizedMessage ?: "Failed to save journal entry") },
         ) {
-            repository.saveJournalEntry(
+            val cleanContent = content.trim()
+            val cleanGratitude = gratitudeNote.trim()
+            val attemptKey = "$dateIso|$mood|$promptText|$cleanContent|$cleanGratitude"
+            val effectiveCreatedAt = if (entryId == 0L) {
+                val persistedDraft = journalDraftMutex.withLock { prefsRepo.journalDraftFlow.first() }
+                if (persistedDraft.content.trim() == cleanContent &&
+                    persistedDraft.gratitude.trim() == cleanGratitude &&
+                    cleanContent.isNotEmpty()
+                ) {
+                    if (persistedDraft.pendingCreatedAtMillis > 0L) {
+                        persistedDraft.pendingCreatedAtMillis
+                    } else {
+                        journalDraftMutex.withLock { prefsRepo.ensureJournalPendingIdentity().second }
+                    }
+                } else {
+                    val prev = pendingJournalAttempt.get()
+                    if (prev != null && prev.key == attemptKey) {
+                        prev.createdAtMillis
+                    } else {
+                        val candidate = createdAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        pendingJournalAttempt.set(PendingSubmissionIdentity(attemptKey, candidate))
+                        candidate
+                    }
+                }
+            } else {
+                createdAtMillis
+            }
+
+            repository.saveJournalEntryIdempotent(
                 JournalEntryEntity(
                     id = entryId,
                     dateIso = dateIso,
                     mood = mood,
                     promptText = promptText,
-                    content = content.trim(),
-                    gratitudeNote = gratitudeNote.trim(),
-                    createdAtMillis = createdAtMillis,
+                    content = cleanContent,
+                    gratitudeNote = cleanGratitude,
+                    createdAtMillis = effectiveCreatedAt,
                 ),
             )
             if (entryId == 0L) {
-                prefsRepo.clearJournalDraft()
+                val clearResult = runCatching {
+                    journalDraftMutex.withLock {
+                        prefsRepo.clearJournalDraft(capturedGen, draftEpoch)
+                    }
+                }
+                if (clearResult.isSuccess) {
+                    val prev = pendingJournalAttempt.get()
+                    if (prev != null && prev.key == attemptKey) {
+                        pendingJournalAttempt.compareAndSet(prev, null)
+                    }
+                    showBanner("Journal entry saved")
+                } else {
+                    showBanner("Journal entry saved, but draft cleanup failed.", isError = true)
+                }
+            } else {
+                showBanner("Journal entry updated")
             }
-            showBanner(if (entryId == 0L) "Journal entry saved" else "Journal entry updated")
             onResult(true, null)
         }
     }
@@ -1054,7 +1185,7 @@ class YearOsViewModel(
 
     fun updateVisionItemImage(item: VisionItemEntity, newImageUri: String) {
         launchSingleFlight("update_vision_image_${item.id}") {
-            repository.updateVisionItemImage(item, newImageUri)
+            repository.updateVisionItemImage(item.id, newImageUri)
             showBanner("Vision photo updated")
         }
     }
@@ -1106,28 +1237,71 @@ class YearOsViewModel(
         unlockDateIso: String,
         onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
+        val capturedGen = capsuleDraftGen.get()
         launchSingleFlight(
             key = "save_capsule",
             onFailure = { onResult(false, it.localizedMessage ?: "Failed to seal capsule") },
         ) {
-            repository.saveCapsule(
+            val cleanTitle = title.trim()
+            val cleanBody = letterBody.trim()
+            val cleanPromise = promise.trim()
+            val cleanUnlock = unlockDateIso.trim()
+            val today = CalendarEngine.todayIso()
+            val attemptKey = "$cleanTitle|$cleanBody|$cleanPromise|$today|$cleanUnlock"
+
+            val persistedDraft = capsuleDraftMutex.withLock { prefsRepo.capsuleDraftFlow.first() }
+            val effectiveCreatedAt = if (persistedDraft.title.trim() == cleanTitle &&
+                persistedDraft.letterBody.trim() == cleanBody &&
+                persistedDraft.promise.trim() == cleanPromise &&
+                persistedDraft.unlockDateIso.trim() == cleanUnlock
+            ) {
+                if (persistedDraft.pendingCreatedAtMillis > 0L) {
+                    persistedDraft.pendingCreatedAtMillis
+                } else {
+                    capsuleDraftMutex.withLock { prefsRepo.ensureCapsulePendingIdentity().second }
+                }
+            } else {
+                val prev = pendingCapsuleAttempt.get()
+                if (prev != null && prev.key == attemptKey) {
+                    prev.createdAtMillis
+                } else {
+                    val candidate = System.currentTimeMillis()
+                    pendingCapsuleAttempt.set(PendingSubmissionIdentity(attemptKey, candidate))
+                    candidate
+                }
+            }
+
+            repository.saveCapsuleIdempotent(
                 FutureCapsuleEntity(
-                    title = title.trim(),
-                    letterBody = letterBody.trim(),
-                    promise = promise.trim(),
-                    writtenDateIso = CalendarEngine.todayIso(),
-                    unlockDateIso = unlockDateIso.trim(),
+                    title = cleanTitle,
+                    letterBody = cleanBody,
+                    promise = cleanPromise,
+                    writtenDateIso = today,
+                    unlockDateIso = cleanUnlock,
+                    createdAtMillis = effectiveCreatedAt,
                 ),
             )
-            prefsRepo.clearCapsuleDraft()
-            showBanner("Time capsule sealed")
+            val clearResult = runCatching {
+                capsuleDraftMutex.withLock {
+                    prefsRepo.clearCapsuleDraft(capturedGen, draftEpoch)
+                }
+            }
+            if (clearResult.isSuccess) {
+                val prev = pendingCapsuleAttempt.get()
+                if (prev != null && prev.key == attemptKey) {
+                    pendingCapsuleAttempt.compareAndSet(prev, null)
+                }
+                showBanner("Time capsule sealed")
+            } else {
+                showBanner("Time capsule sealed, but draft cleanup failed.", isError = true)
+            }
             onResult(true, null)
         }
     }
 
     fun openCapsule(capsule: FutureCapsuleEntity) {
         launchSerialized("open_capsule_${capsule.id}") {
-            repository.markCapsuleOpened(capsule)
+            repository.markCapsuleOpened(capsule.id)
         }
     }
 
@@ -1146,6 +1320,7 @@ class YearOsViewModel(
         pillars: List<String>,
         onResult: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
+        val capturedGen = resetDraftGens[quarterKey]?.get() ?: 0L
         launchSingleFlight(
             key = "save_reset_$quarterKey",
             onFailure = { onResult(false, it.localizedMessage ?: "Failed to lock quarterly reset") },
@@ -1158,9 +1333,16 @@ class YearOsViewModel(
                     pillarTitlesCsv = pillars.joinToString("|"),
                 ),
             )
-            val updatedDrafts = uiState.value.resetDrafts.toMutableMap().apply { remove(quarterKey) }
-            prefsRepo.saveResetDraftsJson(json.encodeToString(updatedDrafts))
-            showBanner("$quarterKey plan locked")
+            val clearResult = runCatching {
+                resetDraftMutex.withLock {
+                    prefsRepo.clearResetDraftForQuarter(quarterKey, capturedGen, draftEpoch)
+                }
+            }
+            if (clearResult.isSuccess) {
+                showBanner("$quarterKey plan locked")
+            } else {
+                showBanner("$quarterKey plan saved, but draft cleanup failed.", isError = true)
+            }
             onResult(true, null)
         }
     }
@@ -1252,6 +1434,11 @@ class YearOsViewModel(
     }
 
     private suspend fun syncRemindersFromPrefs() {
+        val override = syncRemindersOverride
+        if (override != null) {
+            override.invoke()
+            return
+        }
         val prefs = prefsRepo.getPreferencesOnce()
         val habitTimes = repository.getActiveHabitsOnce().map { it.reminderTime }
         ReminderScheduler.syncDailyReminders(
@@ -1277,7 +1464,7 @@ class YearOsViewModel(
         }
     }
 
-    private suspend fun readBackupJsonBounded(uri: Uri): String = withContext(Dispatchers.IO) {
+    private suspend fun readBackupBytesBounded(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
         val maxBytes = YearOsBackupBundle.MAX_BACKUP_FILE_BYTES
         val resolver = getApplication<Application>().contentResolver
         val input = try {
@@ -1301,7 +1488,61 @@ class YearOsViewModel(
                 }
                 out.write(buffer, 0, read)
             }
-            out.toString(Charsets.UTF_8.name())
+            out.toByteArray()
+        }
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = StringBuilder(digest.size * 2)
+        digest.forEach { b ->
+            val v = b.toInt() and 0xFF
+            hex.append(HEX_CHARS[v ushr 4])
+            hex.append(HEX_CHARS[v and 0x0F])
+        }
+        return hex.toString()
+    }
+
+    private suspend fun writeStagedBackupAtomically(token: String, bytes: ByteArray): File =
+        withContext(Dispatchers.IO) {
+            val dir = backupPreviewDir.apply {
+                if (!exists() && !mkdirs()) {
+                    throw BackupIoException("Unable to prepare backup preview cache directory.")
+                }
+            }
+            val tmpFile = File(dir, "preview_${token}.tmp")
+            val finalFile = File(dir, "preview_${token}.json")
+            try {
+                FileOutputStream(tmpFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tmpFile.renameTo(finalFile)) {
+                    throw BackupIoException("Unable to finalize staged backup preview.")
+                }
+                finalFile
+            } catch (t: Throwable) {
+                tmpFile.delete()
+                throw t
+            }
+        }
+
+    private suspend fun cleanupStaleBackupPreviewDirLocked() = withContext(Dispatchers.IO) {
+        val dir = backupPreviewDir
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    private suspend fun clearActiveStagedBackupLocked() {
+        val existing = activeStagedBackup
+        activeStagedBackup = null
+        if (existing != null) {
+            withContext(Dispatchers.IO) {
+                existing.file.delete()
+            }
         }
     }
 
@@ -1319,58 +1560,104 @@ class YearOsViewModel(
 
     fun inspectBackupFromUri(uri: Uri) {
         launchSingleFlight("inspect_backup") {
-            runCatching {
-                val raw = readBackupJsonBounded(uri)
-                val bundle = json.decodeFromString<YearOsBackupBundle>(raw)
-                val plan = repository.validateBackupBundle(bundle)
-                BackupPreviewState(
-                    sourceUri = uri,
-                    formatVersion = plan.formatVersion,
-                    exportedAtMillis = plan.exportedAtMillis,
-                    goalsCount = plan.goals.size,
-                    milestonesCount = plan.milestones.size,
-                    habitsCount = plan.habits.size,
-                    tasksCount = plan.dailyTasks.size,
-                    focusSessionsCount = plan.focusSessions.size,
-                    journalEntriesCount = plan.journalEntries.size,
-                    visionItemsCount = plan.visionItems.size,
-                    capsulesCount = plan.futureCapsules.size,
-                    omittedOrphansCount = plan.omittedOrphansCount,
-                    missingImagesCount = plan.missingImagesCount,
-                )
-            }.onSuccess { preview ->
-                _pendingBackupPreview.value = preview
-            }.onFailure { err ->
+            backupPreviewMutex.withLock {
                 _pendingBackupPreview.value = null
-                showBanner(formatBackupFailureMessage(err), isError = true)
+                clearActiveStagedBackupLocked()
+                runCatching {
+                    val bytes = readBackupBytesBounded(uri)
+                    val sha256 = sha256Hex(bytes)
+                    val raw = bytes.toString(Charsets.UTF_8)
+                    val bundle = json.decodeFromString<YearOsBackupBundle>(raw)
+                    val plan = repository.validateBackupBundle(bundle)
+                    val previewToken = UUID.randomUUID().toString()
+                    val stagedFile = writeStagedBackupAtomically(previewToken, bytes)
+                    previewToken to StagedBackupEntry(previewToken, stagedFile, sha256) to
+                        BackupPreviewState(
+                            sourceUri = uri,
+                            formatVersion = plan.formatVersion,
+                            exportedAtMillis = plan.exportedAtMillis,
+                            goalsCount = plan.goals.size,
+                            milestonesCount = plan.milestones.size,
+                            habitsCount = plan.habits.size,
+                            tasksCount = plan.dailyTasks.size,
+                            focusSessionsCount = plan.focusSessions.size,
+                            journalEntriesCount = plan.journalEntries.size,
+                            visionItemsCount = plan.visionItems.size,
+                            capsulesCount = plan.futureCapsules.size,
+                            omittedOrphansCount = plan.omittedOrphansCount,
+                            missingImagesCount = plan.missingImagesCount,
+                            previewToken = previewToken,
+                            payloadSha256 = sha256,
+                        )
+                }.onSuccess { (tokenToStaged, preview) ->
+                    activeStagedBackup = tokenToStaged.second
+                    _pendingBackupPreview.value = preview
+                }.onFailure { err ->
+                    clearActiveStagedBackupLocked()
+                    _pendingBackupPreview.value = null
+                    showBanner(formatBackupFailureMessage(err), isError = true)
+                }
             }
         }
     }
 
     fun dismissBackupPreview() {
         _pendingBackupPreview.value = null
+        viewModelScope.launch {
+            backupPreviewMutex.withLock {
+                clearActiveStagedBackupLocked()
+            }
+        }
     }
 
-    fun confirmRestoreBackup(uri: Uri) {
+    fun confirmRestoreBackup(previewToken: String) {
         launchSingleFlight("restore_backup") {
-            _isRestoringBackup.value = true
-            try {
-                val raw = readBackupJsonBounded(uri)
-                val bundle = json.decodeFromString<YearOsBackupBundle>(raw)
-                repository.restoreFromBackup(bundle)
-                _liveFocusRemainingSeconds.value = null
-                _isJournalUnlocked.value = false
-                _pendingBackupPreview.value = null
-                val reminderResult = runCatching { syncRemindersFromPrefs() }
-                if (reminderResult.isSuccess) {
-                    showBanner("Backup restored locally")
-                } else {
-                    showBanner("Data restored, but reminder scheduling failed. Review Notifications.", isError = true)
+            backupPreviewMutex.withLock {
+                val preview = _pendingBackupPreview.value
+                val staged = activeStagedBackup
+                if (previewToken.isBlank() ||
+                    preview == null ||
+                    staged == null ||
+                    preview.previewToken != previewToken ||
+                    staged.token != previewToken ||
+                    preview.payloadSha256 != staged.sha256
+                ) {
+                    showBanner("No validated backup preview matches this confirmation.", isError = true)
+                    return@withLock
                 }
-            } catch (err: Throwable) {
-                showBanner(formatBackupFailureMessage(err), isError = true)
-            } finally {
-                _isRestoringBackup.value = false
+
+                // Consume token immediately so double-confirm or replay is rejected
+                activeStagedBackup = null
+                _pendingBackupPreview.value = null
+                _isRestoringBackup.value = true
+                try {
+                    val stagedBytes = withContext(Dispatchers.IO) {
+                        if (!staged.file.exists() || !staged.file.isFile) {
+                            throw BackupValidationException("Staged backup file is missing. Re-select backup.")
+                        }
+                        staged.file.readBytes()
+                    }
+                    if (sha256Hex(stagedBytes) != staged.sha256) {
+                        throw BackupValidationException("Staged backup payload integrity check failed.")
+                    }
+                    val bundle = json.decodeFromString<YearOsBackupBundle>(stagedBytes.toString(Charsets.UTF_8))
+                    repository.restoreFromBackup(bundle)
+                    _liveFocusRemainingSeconds.value = null
+                    _isJournalUnlocked.value = false
+                    val reminderResult = runCatching { syncRemindersFromPrefs() }
+                    if (reminderResult.isSuccess) {
+                        showBanner("Backup restored locally")
+                    } else {
+                        showBanner("Backup restored, but reminder scheduling failed. Review Notifications.", isError = true)
+                    }
+                } catch (err: Throwable) {
+                    showBanner(formatBackupFailureMessage(err), isError = true)
+                } finally {
+                    withContext(Dispatchers.IO) {
+                        staged.file.delete()
+                    }
+                    _isRestoringBackup.value = false
+                }
             }
         }
     }
@@ -1415,8 +1702,6 @@ class YearOsViewModel(
         }
     }
 
-    fun restoreBackupFromUri(uri: Uri) = confirmRestoreBackup(uri)
-
     fun deleteAllLocalData(onCleared: () -> Unit = {}) {
         launchSingleFlight("delete_all") {
             ReminderScheduler.cancelFocusCompletion(getApplication())
@@ -1431,10 +1716,18 @@ class YearOsViewModel(
             _liveFocusRemainingSeconds.value = null
             _isJournalUnlocked.value = false
             _pendingBackupPreview.value = null
+            backupPreviewMutex.withLock {
+                clearActiveStagedBackupLocked()
+                cleanupStaleBackupPreviewDirLocked()
+            }
             repository.deleteAllLocalData()
             showBanner("All local data erased")
             onCleared()
         }
+    }
+
+    companion object {
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
     }
 
     class Factory(private val app: YearOsApplication) : ViewModelProvider.Factory {

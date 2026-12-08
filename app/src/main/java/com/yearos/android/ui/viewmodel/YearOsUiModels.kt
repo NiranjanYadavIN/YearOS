@@ -21,6 +21,7 @@ import com.yearos.android.data.preferences.UserPreferencesSnapshot
 import com.yearos.android.domain.CalendarEngine
 import com.yearos.android.ui.theme.ThemeMode
 import kotlinx.serialization.Serializable
+import java.util.UUID
 
 @Serializable
 data class QuarterlyResetDraft(
@@ -43,6 +44,8 @@ data class BackupPreviewState(
     val capsulesCount: Int,
     val omittedOrphansCount: Int,
     val missingImagesCount: Int,
+    val previewToken: String = UUID.randomUUID().toString(),
+    val payloadSha256: String = "",
 )
 
 data class UndoActionState(

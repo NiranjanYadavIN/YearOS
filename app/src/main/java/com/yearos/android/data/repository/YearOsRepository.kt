@@ -1,9 +1,9 @@
 package com.yearos.android.data.repository
 
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import androidx.annotation.VisibleForTesting
 import androidx.room.withTransaction
 import com.yearos.android.data.local.DailyTaskEntity
 import com.yearos.android.data.local.DayNoteEntity
@@ -23,16 +23,17 @@ import com.yearos.android.data.preferences.FocusTimerPersistedState
 import com.yearos.android.data.preferences.UserPreferencesRepository
 import com.yearos.android.data.preferences.UserPreferencesSnapshot
 import com.yearos.android.domain.CalendarEngine
-import com.yearos.android.worker.ReminderScheduler
+import com.yearos.android.util.SupportedImageFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.io.IOException
 import java.util.GregorianCalendar
-import java.util.UUID
 
 open class BackupValidationException(message: String) : IllegalArgumentException(message)
 class BackupUnsupportedVersionException(version: Int) :
@@ -91,12 +92,37 @@ data class YearOsBackupBundle(
     }
 }
 
+data class IdempotentInsertResult(
+    val entityId: Long,
+    val wasAlreadyPresent: Boolean,
+)
+
 class YearOsRepository(
     private val db: YearOsDatabase,
     private val prefsRepo: UserPreferencesRepository,
     private val appContext: Context,
 ) {
     private val dao = db.dao()
+    private val recoveryCoordinator = BackupRecoveryCoordinator(db, dao, prefsRepo, appContext)
+
+    @VisibleForTesting
+    internal var onOnboardingAfterProfileWrite: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onOnboardingAfterGoalWrite: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onOnboardingAfterHabitWrite: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal fun setRestoreFaultPointHook(hook: (suspend (RestoreFaultPoint) -> Unit)?) {
+        recoveryCoordinator.onRestoreFaultPoint = hook
+    }
+
+    @VisibleForTesting
+    internal fun setTimerCancelOverride(hook: (suspend () -> Unit)?) {
+        recoveryCoordinator.timerCancelOverride = hook
+    }
 
     val goals: Flow<List<GoalEntity>> = dao.observeActiveGoals()
     val allGoals: Flow<List<GoalEntity>> = dao.observeAllGoals()
@@ -118,11 +144,243 @@ class YearOsRepository(
     fun observeMilestonesForGoal(goalId: Long): Flow<List<MilestoneEntity>> = dao.observeMilestonesForGoal(goalId)
     fun observeDayNote(dateIso: String): Flow<DayNoteEntity?> = dao.observeDayNote(dateIso)
 
-    suspend fun saveGoal(goal: GoalEntity): Long = dao.insertGoal(goal)
-    suspend fun updateGoal(goal: GoalEntity) = dao.updateGoal(goal)
-    suspend fun archiveGoal(goal: GoalEntity) = dao.updateGoal(goal.copy(isArchived = true))
-    suspend fun unarchiveGoal(goal: GoalEntity) = dao.updateGoal(goal.copy(isArchived = false))
-    suspend fun deleteGoal(goalId: Long) {
+    suspend fun reconcilePendingRestoreIfNeeded() {
+        globalMutationMutex.withLock {
+            reconcileLocked()
+        }
+    }
+
+    suspend fun <T> withWorkerCoordinationLock(block: suspend () -> T): T {
+        return globalMutationMutex.withLock {
+            reconcileLocked()
+            block()
+        }
+    }
+
+    private suspend fun <T> withMutationLock(block: suspend () -> T): T {
+        return globalMutationMutex.withLock {
+            reconcileLocked()
+            block()
+        }
+    }
+
+    private suspend fun reconcileLocked() {
+        if (recoveryCoordinator.hasPendingRecoveryJournal()) {
+            recoveryCoordinator.reconcilePendingRestoreIfNeededLocked(::clearDatabaseTables)
+        }
+    }
+
+    // Onboarding (REG-03): atomic/recoverable idempotent setup
+    suspend fun completeOnboardingSetup(
+        setupToken: String,
+        userName: String,
+        priorities: List<String>,
+        firstGoalTitle: String,
+        firstHabitTitle: String,
+    ): Pair<Long?, Long?> = withMutationLock {
+        val normalizedName = userName.trim()
+        val cleanGoalTitle = firstGoalTitle.trim()
+        val cleanHabitTitle = firstHabitTitle.trim()
+        val year = CalendarEngine.currentYear()
+        val expectedWhy = "Started during $year YearOS setup"
+
+        prefsRepo.saveOnboardingProfilePending(setupToken, normalizedName, priorities)
+        onOnboardingAfterProfileWrite?.invoke()
+
+        val checkpoint = prefsRepo.getOnboardingCheckpoint()
+        val goalId: Long? = if (cleanGoalTitle.isNotBlank()) {
+            val resolvedGoalId = db.withTransaction {
+                val existingByCheckpoint = if (checkpoint.pendingToken == setupToken && checkpoint.seedGoalId > 0L) {
+                    dao.getGoalOnce(checkpoint.seedGoalId)
+                } else {
+                    null
+                }
+                val existing = existingByCheckpoint ?: dao.getAllGoalsOnce().firstOrNull {
+                    it.title == cleanGoalTitle &&
+                        it.whyNote == expectedWhy &&
+                        it.targetYear == year
+                }
+                existing?.id ?: dao.insertGoal(
+                    GoalEntity(
+                        title = cleanGoalTitle,
+                        category = mapPriorityToGoalCategory(priorities.firstOrNull()),
+                        targetYear = year,
+                        dueDateIso = "$year-12-31",
+                        whyNote = expectedWhy,
+                    ),
+                )
+            }
+            prefsRepo.recordOnboardingSeedIds(setupToken, resolvedGoalId, null)
+            resolvedGoalId
+        } else {
+            null
+        }
+        onOnboardingAfterGoalWrite?.invoke()
+
+        val habitId: Long? = if (cleanHabitTitle.isNotBlank()) {
+            val resolvedHabitId = db.withTransaction {
+                val existingByCheckpoint = if (checkpoint.pendingToken == setupToken && checkpoint.seedHabitId > 0L) {
+                    dao.getHabitOnce(checkpoint.seedHabitId)
+                } else {
+                    null
+                }
+                val existing = existingByCheckpoint ?: dao.getAllHabitsOnce().firstOrNull {
+                    it.title == cleanHabitTitle &&
+                        it.linkedGoalId == goalId &&
+                        it.timeOfDay == "Morning" &&
+                        it.reminderTime == "07:30"
+                }
+                existing?.id ?: dao.insertHabit(
+                    HabitEntity(
+                        title = cleanHabitTitle,
+                        timeOfDay = "Morning",
+                        reminderTime = "07:30",
+                        linkedGoalId = goalId,
+                        startDateIso = CalendarEngine.todayIso(),
+                    ),
+                )
+            }
+            prefsRepo.recordOnboardingSeedIds(setupToken, goalId, resolvedHabitId)
+            resolvedHabitId
+        } else {
+            null
+        }
+        onOnboardingAfterHabitWrite?.invoke()
+
+        prefsRepo.completeOnboardingAtomically(
+            setupToken = setupToken,
+            userName = normalizedName,
+            priorities = priorities,
+            goalId = goalId,
+            habitId = habitId,
+        )
+        goalId to habitId
+    }
+
+    private fun mapPriorityToGoalCategory(priority: String?): String = when {
+        priority.isNullOrBlank() -> "Growth"
+        priority.contains("Health", ignoreCase = true) -> "Health"
+        priority.contains("Career", ignoreCase = true) -> "Career"
+        priority.contains("Finance", ignoreCase = true) -> "Finance"
+        priority.contains("Relationship", ignoreCase = true) -> "Relationships"
+        else -> "Growth"
+    }
+
+    // Goals & Milestones (REG-04 fresh transactional reads)
+    suspend fun saveGoal(goal: GoalEntity): Long = withMutationLock {
+        if (goal.id == 0L) {
+            dao.insertGoal(goal)
+        } else {
+            db.withTransaction {
+                val fresh = dao.getGoalOnce(goal.id)
+                    ?: throw IllegalStateException("Goal no longer exists.")
+                dao.updateGoal(
+                    fresh.copy(
+                        title = goal.title,
+                        category = goal.category,
+                        targetYear = goal.targetYear,
+                        dueDateIso = goal.dueDateIso,
+                        whyNote = goal.whyNote,
+                    ),
+                )
+                fresh.id
+            }
+        }
+    }
+
+    suspend fun saveOrUpdateGoalFields(
+        id: Long,
+        title: String,
+        category: String,
+        targetYear: Int,
+        dueDateIso: String,
+        whyNote: String,
+    ): Long = withMutationLock {
+        db.withTransaction {
+            if (id == 0L) {
+                dao.insertGoal(
+                    GoalEntity(
+                        title = title,
+                        category = category,
+                        targetYear = targetYear,
+                        dueDateIso = dueDateIso,
+                        whyNote = whyNote,
+                    ),
+                )
+            } else {
+                val fresh = dao.getGoalOnce(id)
+                    ?: throw IllegalStateException("Goal no longer exists.")
+                dao.updateGoal(
+                    fresh.copy(
+                        title = title,
+                        category = category,
+                        targetYear = targetYear,
+                        dueDateIso = dueDateIso,
+                        whyNote = whyNote,
+                    ),
+                )
+                fresh.id
+            }
+        }
+    }
+
+    suspend fun updateGoal(goal: GoalEntity) = withMutationLock {
+        db.withTransaction {
+            val fresh = dao.getGoalOnce(goal.id) ?: return@withTransaction
+            dao.updateGoal(
+                fresh.copy(
+                    title = goal.title,
+                    category = goal.category,
+                    targetYear = goal.targetYear,
+                    dueDateIso = goal.dueDateIso,
+                    whyNote = goal.whyNote,
+                    isCompleted = goal.isCompleted,
+                    completedDateIso = goal.completedDateIso,
+                    isArchived = goal.isArchived,
+                ),
+            )
+        }
+    }
+
+    suspend fun toggleGoalComplete(goalId: Long): Boolean = withMutationLock {
+        db.withTransaction {
+            val fresh = dao.getGoalOnce(goalId) ?: return@withTransaction false
+            val next = !fresh.isCompleted
+            dao.updateGoal(
+                fresh.copy(
+                    isCompleted = next,
+                    completedDateIso = if (next) CalendarEngine.todayIso() else null,
+                ),
+            )
+            true
+        }
+    }
+
+    suspend fun toggleGoalComplete(goal: GoalEntity): Boolean = toggleGoalComplete(goal.id)
+
+    suspend fun archiveGoal(goalId: Long) = withMutationLock {
+        db.withTransaction {
+            val fresh = dao.getGoalOnce(goalId) ?: return@withTransaction
+            if (!fresh.isArchived) {
+                dao.updateGoal(fresh.copy(isArchived = true))
+            }
+        }
+    }
+
+    suspend fun archiveGoal(goal: GoalEntity) = archiveGoal(goal.id)
+
+    suspend fun unarchiveGoal(goalId: Long) = withMutationLock {
+        db.withTransaction {
+            val fresh = dao.getGoalOnce(goalId) ?: return@withTransaction
+            if (fresh.isArchived) {
+                dao.updateGoal(fresh.copy(isArchived = false))
+            }
+        }
+    }
+
+    suspend fun unarchiveGoal(goal: GoalEntity) = unarchiveGoal(goal.id)
+
+    suspend fun deleteGoal(goalId: Long) = withMutationLock {
         db.withTransaction {
             dao.clearGoalLinkFromHabits(goalId)
             dao.clearGoalLinkFromTasks(goalId)
@@ -131,39 +389,45 @@ class YearOsRepository(
         }
     }
 
-    suspend fun saveMilestone(milestone: MilestoneEntity): Long {
-        return db.withTransaction {
-            val id = dao.insertMilestone(milestone)
-            syncGoalCompletionFromMilestones(milestone.goalId)
-            id
-        }
-    }
-
-    suspend fun restoreMilestone(milestone: MilestoneEntity): Long {
-        return db.withTransaction {
-            val id = dao.insertMilestone(milestone)
-            syncGoalCompletionFromMilestones(milestone.goalId)
-            id
-        }
-    }
-
-    suspend fun toggleMilestone(milestone: MilestoneEntity) {
+    suspend fun saveMilestone(milestone: MilestoneEntity): Long = withMutationLock {
         db.withTransaction {
-            val next = !milestone.isCompleted
+            val id = dao.insertMilestone(milestone)
+            syncGoalCompletionFromMilestones(milestone.goalId)
+            id
+        }
+    }
+
+    suspend fun restoreMilestone(milestone: MilestoneEntity): Long = withMutationLock {
+        db.withTransaction {
+            if (dao.getGoalOnce(milestone.goalId) == null) return@withTransaction 0L
+            val id = dao.insertMilestone(milestone)
+            syncGoalCompletionFromMilestones(milestone.goalId)
+            id
+        }
+    }
+
+    suspend fun toggleMilestone(milestoneId: Long): Boolean = withMutationLock {
+        db.withTransaction {
+            val fresh = dao.getMilestoneOnce(milestoneId) ?: return@withTransaction false
+            val next = !fresh.isCompleted
             dao.updateMilestone(
-                milestone.copy(
+                fresh.copy(
                     isCompleted = next,
                     completedDateIso = if (next) CalendarEngine.todayIso() else null,
                 ),
             )
-            syncGoalCompletionFromMilestones(milestone.goalId)
+            syncGoalCompletionFromMilestones(fresh.goalId)
+            true
         }
     }
 
-    suspend fun deleteMilestone(milestone: MilestoneEntity) {
+    suspend fun toggleMilestone(milestone: MilestoneEntity): Boolean = toggleMilestone(milestone.id)
+
+    suspend fun deleteMilestone(milestone: MilestoneEntity) = withMutationLock {
         db.withTransaction {
-            dao.deleteMilestone(milestone.id)
-            syncGoalCompletionFromMilestones(milestone.goalId)
+            val fresh = dao.getMilestoneOnce(milestone.id) ?: return@withTransaction
+            dao.deleteMilestone(fresh.id)
+            syncGoalCompletionFromMilestones(fresh.goalId)
         }
     }
 
@@ -183,15 +447,45 @@ class YearOsRepository(
         }
     }
 
-    suspend fun saveHabit(habit: HabitEntity): Long = dao.insertHabit(habit)
+    // Habits
+    suspend fun saveHabit(habit: HabitEntity): Long = withMutationLock {
+        if (habit.id == 0L) {
+            dao.insertHabit(habit)
+        } else {
+            db.withTransaction {
+                val fresh = dao.getHabitOnce(habit.id)
+                    ?: throw IllegalStateException("Habit no longer exists.")
+                dao.updateHabit(
+                    habit.copy(
+                        createdAtMillis = fresh.createdAtMillis,
+                    ),
+                )
+                fresh.id
+            }
+        }
+    }
+
     suspend fun getHabitOnce(habitId: Long): HabitEntity? = dao.getHabitOnce(habitId)
     suspend fun getActiveHabitsOnce(): List<HabitEntity> = dao.getAllHabitsOnce().filter { it.isActive }
-    suspend fun setHabitActive(habit: HabitEntity, isActive: Boolean) =
-        dao.updateHabit(habit.copy(isActive = isActive))
-    suspend fun deleteHabit(habitId: Long) = dao.deleteHabit(habitId)
 
-    suspend fun toggleHabitForDate(habitId: Long, dateIso: String) {
+    suspend fun setHabitActive(habitId: Long, isActive: Boolean) = withMutationLock {
         db.withTransaction {
+            val fresh = dao.getHabitOnce(habitId) ?: return@withTransaction
+            if (fresh.isActive != isActive) {
+                dao.updateHabit(fresh.copy(isActive = isActive))
+            }
+        }
+    }
+
+    suspend fun setHabitActive(habit: HabitEntity, isActive: Boolean) = setHabitActive(habit.id, isActive)
+
+    suspend fun deleteHabit(habitId: Long) = withMutationLock {
+        dao.deleteHabit(habitId)
+    }
+
+    suspend fun toggleHabitForDate(habitId: Long, dateIso: String) = withMutationLock {
+        db.withTransaction {
+            if (dao.getHabitOnce(habitId) == null) return@withTransaction
             val existing = dao.getHabitLog(habitId, dateIso)
             if (existing != null && existing.completed) {
                 dao.deleteHabitLog(habitId, dateIso)
@@ -209,10 +503,15 @@ class YearOsRepository(
         }
     }
 
-    suspend fun saveTask(task: DailyTaskEntity): Long = dao.insertTask(task)
+    // Tasks
+    suspend fun saveTask(task: DailyTaskEntity): Long = withMutationLock {
+        dao.insertTask(task)
+    }
+
     suspend fun getTaskOnce(taskId: Long): DailyTaskEntity? = dao.getTaskOnce(taskId)
     suspend fun getAllTasksOnce(): List<DailyTaskEntity> = dao.getAllTasksOnce()
-    suspend fun toggleTask(task: DailyTaskEntity, dateIso: String = CalendarEngine.todayIso()) {
+
+    suspend fun toggleTask(task: DailyTaskEntity, dateIso: String = CalendarEngine.todayIso()) = withMutationLock {
         db.withTransaction {
             val freshTask = dao.getTaskOnce(task.id) ?: return@withTransaction
             val existingLog = dao.getTaskLog(freshTask.id, dateIso)
@@ -240,15 +539,18 @@ class YearOsRepository(
         }
     }
 
-    suspend fun deleteTask(taskId: Long) = dao.deleteTask(taskId)
+    suspend fun deleteTask(taskId: Long) = withMutationLock {
+        dao.deleteTask(taskId)
+    }
 
+    // Focus
     suspend fun logFocusSession(
         taskTitle: String,
         durationMinutes: Int,
         modeLabel: String,
         completedAtEpochMillis: Long = System.currentTimeMillis(),
         sessionId: String? = null,
-    ) {
+    ) = withMutationLock {
         val completionCal = GregorianCalendar().apply { timeInMillis = completedAtEpochMillis }
         val isBreak = modeLabel.equals("Break", ignoreCase = true)
         dao.insertFocusSession(
@@ -270,16 +572,16 @@ class YearOsRepository(
         modeLabel: String,
         totalSeconds: Int,
         completedAtEpochMillis: Long,
-    ): Boolean {
+    ): Boolean = withMutationLock {
         val cleanSessionId = sessionId.trim()
-        if (cleanSessionId.isBlank()) return false
+        if (cleanSessionId.isBlank()) return@withMutationLock false
 
         val timer = prefsRepo.focusTimerFlow.first()
         val matchesActive = timer.sessionId == cleanSessionId
         val matchesLegacyRunning = timer.sessionId.isEmpty() && timer.isRunning && cleanSessionId.startsWith("legacy_")
         val existingSession = dao.getFocusSessionBySessionId(cleanSessionId)
         if (!matchesActive && !matchesLegacyRunning && existingSession == null) {
-            return false
+            return@withMutationLock false
         }
 
         val isBreak = modeLabel.equals("Break", ignoreCase = true)
@@ -300,23 +602,104 @@ class YearOsRepository(
                 }
             }
         }
-        return prefsRepo.claimFocusTimerCompletion(cleanSessionId, totalSeconds)
+        prefsRepo.claimFocusTimerCompletion(cleanSessionId, totalSeconds)
     }
 
-    suspend fun saveJournalEntry(entry: JournalEntryEntity): Long = dao.insertJournalEntry(entry)
-    suspend fun deleteJournalEntry(entryId: Long) = dao.deleteJournalEntry(entryId)
+    // Journal (REG-05)
+    suspend fun saveJournalEntry(entry: JournalEntryEntity): Long = withMutationLock {
+        dao.insertJournalEntry(entry)
+    }
 
-    suspend fun saveVisionItem(item: VisionItemEntity): Long = dao.insertVisionItem(item)
+    suspend fun saveJournalEntryIdempotent(entry: JournalEntryEntity): IdempotentInsertResult =
+        withMutationLock {
+            db.withTransaction {
+                if (entry.id > 0L) {
+                    val fresh = dao.getJournalEntryOnce(entry.id)
+                        ?: throw IllegalStateException("Journal entry no longer exists.")
+                    dao.insertJournalEntry(
+                        fresh.copy(
+                            mood = entry.mood,
+                            content = entry.content,
+                            gratitudeNote = entry.gratitudeNote,
+                        ),
+                    )
+                    IdempotentInsertResult(fresh.id, wasAlreadyPresent = false)
+                } else {
+                    val existing = dao.findMatchingJournalEntry(
+                        dateIso = entry.dateIso,
+                        mood = entry.mood,
+                        promptText = entry.promptText,
+                        content = entry.content,
+                        gratitudeNote = entry.gratitudeNote,
+                        createdAtMillis = entry.createdAtMillis,
+                    )
+                    if (existing != null) {
+                        IdempotentInsertResult(existing.id, wasAlreadyPresent = true)
+                    } else {
+                        val insertedId = dao.insertJournalEntry(entry)
+                        IdempotentInsertResult(insertedId, wasAlreadyPresent = false)
+                    }
+                }
+            }
+        }
 
-    suspend fun updateVisionItemImage(item: VisionItemEntity, newImageUri: String) {
-        val oldUri = item.imageUri
-        dao.insertVisionItem(item.copy(imageUri = newImageUri))
-        if (oldUri.isNotBlank() && oldUri != newImageUri) {
+    suspend fun findMatchingJournalEntryOnce(
+        dateIso: String,
+        mood: String,
+        promptText: String,
+        content: String,
+        gratitudeNote: String,
+        createdAtMillis: Long,
+    ): JournalEntryEntity? = dao.findMatchingJournalEntry(
+        dateIso = dateIso,
+        mood = mood,
+        promptText = promptText,
+        content = content,
+        gratitudeNote = gratitudeNote,
+        createdAtMillis = createdAtMillis,
+    )
+
+    suspend fun hasCommittedPendingJournal(
+        content: String,
+        gratitudeNote: String,
+        createdAtMillis: Long,
+    ): Boolean {
+        if (createdAtMillis <= 0L) return false
+        val cleanContent = content.trim()
+        val cleanGratitude = gratitudeNote.trim()
+        return dao.getAllJournalEntriesOnce().any {
+            it.createdAtMillis == createdAtMillis &&
+                it.content == cleanContent &&
+                it.gratitudeNote == cleanGratitude
+        }
+    }
+
+    suspend fun deleteJournalEntry(entryId: Long) = withMutationLock {
+        dao.deleteJournalEntry(entryId)
+    }
+
+    // Vision Board (REG-04 fresh transactional updates)
+    suspend fun saveVisionItem(item: VisionItemEntity): Long = withMutationLock {
+        dao.insertVisionItem(item)
+    }
+
+    suspend fun updateVisionItemImage(itemId: Long, newImageUri: String) = withMutationLock {
+        var oldUri = ""
+        val updated = db.withTransaction {
+            val fresh = dao.getVisionItemOnce(itemId) ?: return@withTransaction false
+            oldUri = fresh.imageUri
+            dao.insertVisionItem(fresh.copy(imageUri = newImageUri))
+            true
+        }
+        if (updated && oldUri.isNotBlank() && oldUri != newImageUri) {
             deleteUnreferencedVisionFile(oldUri)
         }
     }
 
-    suspend fun deleteVisionItem(itemId: Long) {
+    suspend fun updateVisionItemImage(item: VisionItemEntity, newImageUri: String) =
+        updateVisionItemImage(item.id, newImageUri)
+
+    suspend fun deleteVisionItem(itemId: Long) = withMutationLock {
         val existing = dao.getVisionItemOnce(itemId)
         dao.deleteVisionItem(itemId)
         val uri = existing?.imageUri.orEmpty()
@@ -351,30 +734,103 @@ class YearOsRepository(
         }
     }
 
-    suspend fun saveLifeBalance(entry: LifeBalanceEntity): Long = dao.insertLifeBalance(entry)
+    // Life Balance
+    suspend fun saveLifeBalance(entry: LifeBalanceEntity): Long = withMutationLock {
+        dao.insertLifeBalance(entry)
+    }
 
-    suspend fun saveCapsule(capsule: FutureCapsuleEntity): Long = dao.insertCapsule(capsule)
-    suspend fun deleteCapsule(capsuleId: Long) = dao.deleteCapsule(capsuleId)
-    suspend fun markCapsuleOpened(capsule: FutureCapsuleEntity) {
-        if (!capsule.isOpened) {
-            dao.updateCapsule(
-                capsule.copy(
-                    isOpened = true,
-                    openedDateIso = CalendarEngine.todayIso(),
-                ),
-            )
+    // Future Capsules (REG-04 & REG-05)
+    suspend fun saveCapsule(capsule: FutureCapsuleEntity): Long = withMutationLock {
+        dao.insertCapsule(capsule)
+    }
+
+    suspend fun saveCapsuleIdempotent(capsule: FutureCapsuleEntity): IdempotentInsertResult =
+        withMutationLock {
+            db.withTransaction {
+                val existing = dao.findMatchingCapsule(
+                    title = capsule.title,
+                    letterBody = capsule.letterBody,
+                    promise = capsule.promise,
+                    writtenDateIso = capsule.writtenDateIso,
+                    unlockDateIso = capsule.unlockDateIso,
+                    createdAtMillis = capsule.createdAtMillis,
+                )
+                if (existing != null) {
+                    IdempotentInsertResult(existing.id, wasAlreadyPresent = true)
+                } else {
+                    val insertedId = dao.insertCapsule(capsule)
+                    IdempotentInsertResult(insertedId, wasAlreadyPresent = false)
+                }
+            }
+        }
+
+    suspend fun findMatchingCapsuleOnce(
+        title: String,
+        letterBody: String,
+        promise: String,
+        writtenDateIso: String,
+        unlockDateIso: String,
+        createdAtMillis: Long,
+    ): FutureCapsuleEntity? = dao.findMatchingCapsule(
+        title = title,
+        letterBody = letterBody,
+        promise = promise,
+        writtenDateIso = writtenDateIso,
+        unlockDateIso = unlockDateIso,
+        createdAtMillis = createdAtMillis,
+    )
+
+    suspend fun hasCommittedPendingCapsule(
+        title: String,
+        letterBody: String,
+        promise: String,
+        unlockDateIso: String,
+        createdAtMillis: Long,
+    ): Boolean {
+        if (createdAtMillis <= 0L) return false
+        val cleanTitle = title.trim()
+        val cleanBody = letterBody.trim()
+        val cleanPromise = promise.trim()
+        val cleanUnlock = unlockDateIso.trim()
+        return dao.getAllCapsulesOnce().any {
+            it.createdAtMillis == createdAtMillis &&
+                it.title == cleanTitle &&
+                it.letterBody == cleanBody &&
+                it.promise == cleanPromise &&
+                it.unlockDateIso == cleanUnlock
         }
     }
 
-    suspend fun saveQuarterlyReset(reset: QuarterlyResetEntity): Long {
-        return db.withTransaction {
+    suspend fun deleteCapsule(capsuleId: Long) = withMutationLock {
+        dao.deleteCapsule(capsuleId)
+    }
+
+    suspend fun markCapsuleOpened(capsuleId: Long) = withMutationLock {
+        db.withTransaction {
+            val fresh = dao.getCapsuleOnce(capsuleId) ?: return@withTransaction
+            if (!fresh.isOpened) {
+                dao.updateCapsule(
+                    fresh.copy(
+                        isOpened = true,
+                        openedDateIso = CalendarEngine.todayIso(),
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun markCapsuleOpened(capsule: FutureCapsuleEntity) = markCapsuleOpened(capsule.id)
+
+    // Quarterly Reset & Day Notes
+    suspend fun saveQuarterlyReset(reset: QuarterlyResetEntity): Long = withMutationLock {
+        db.withTransaction {
             val existing = dao.getQuarterlyResetByKey(reset.quarterKey)
             val resolved = if (existing != null) reset.copy(id = existing.id) else reset
             dao.insertQuarterlyReset(resolved)
         }
     }
 
-    suspend fun saveDailyReflection(dateIso: String, reflection: String) {
+    suspend fun saveDailyReflection(dateIso: String, reflection: String) = withMutationLock {
         db.withTransaction {
             val existing = dao.getDayNoteOnce(dateIso)
             dao.upsertDayNote(
@@ -388,7 +844,7 @@ class YearOsRepository(
         }
     }
 
-    suspend fun saveQuickNote(dateIso: String, quickNote: String) {
+    suspend fun saveQuickNote(dateIso: String, quickNote: String) = withMutationLock {
         db.withTransaction {
             val existing = dao.getDayNoteOnce(dateIso)
             dao.upsertDayNote(
@@ -402,7 +858,7 @@ class YearOsRepository(
         }
     }
 
-    suspend fun toggleRestDay(dateIso: String) {
+    suspend fun toggleRestDay(dateIso: String) = withMutationLock {
         db.withTransaction {
             val existing = dao.getDayNoteOnce(dateIso)
             dao.upsertDayNote(
@@ -416,7 +872,12 @@ class YearOsRepository(
         }
     }
 
-    suspend fun exportBackupBundle(recordTimestamp: Boolean = true): YearOsBackupBundle {
+    // Export & Backup
+    suspend fun exportBackupBundle(recordTimestamp: Boolean = true): YearOsBackupBundle = withMutationLock {
+        exportBackupBundleLocked(recordTimestamp)
+    }
+
+    private suspend fun exportBackupBundleLocked(recordTimestamp: Boolean): YearOsBackupBundle {
         val now = System.currentTimeMillis()
         if (recordTimestamp) {
             prefsRepo.recordBackupTimestamp(now)
@@ -466,8 +927,8 @@ class YearOsRepository(
         )
     }
 
-    suspend fun exportMarkdownReport(): String {
-        val bundle = exportBackupBundle(recordTimestamp = false)
+    suspend fun exportMarkdownReport(): String = withMutationLock {
+        val bundle = exportBackupBundleLocked(recordTimestamp = false)
         val sb = StringBuilder()
         sb.appendLine("# YearOS Personal Archive")
         sb.appendLine("Exported: ${CalendarEngine.formatMillisDateTime(bundle.exportedAtMillis)}")
@@ -502,10 +963,16 @@ class YearOsRepository(
         bundle.futureCapsules.forEach { c ->
             sb.appendLine("- ${c.title} (written ${c.writtenDateIso}, unlocks ${c.unlockDateIso})")
         }
-        return sb.toString()
+        sb.toString()
     }
 
     fun validateBackupBundle(bundle: YearOsBackupBundle): ValidatedBackupPlan {
+        return validateBackupBundleInternal(bundle).first
+    }
+
+    private fun validateBackupBundleInternal(
+        bundle: YearOsBackupBundle,
+    ): Pair<ValidatedBackupPlan, Map<String, Pair<ByteArray, SupportedImageFormat>>> {
         if (bundle.formatVersion !in 1..YearOsBackupBundle.CURRENT_FORMAT_VERSION) {
             throw BackupUnsupportedVersionException(bundle.formatVersion)
         }
@@ -682,20 +1149,8 @@ class YearOsRepository(
             note
         }
 
-        var totalImageBytes = 0
-        bundle.embeddedVisionImages.forEach { (key, b64) ->
-            if (key.isBlank() || b64.isBlank()) {
-                throw BackupValidationException("Backup contains malformed embedded image entry.")
-            }
-            if (b64.length > YearOsBackupBundle.MAX_SINGLE_VISION_IMAGE_BYTES * 2) {
-                throw BackupSizeExceededException("An embedded vision board photo exceeds allowed backup size.")
-            }
-            val approxBytes = (b64.length * 3) / 4
-            totalImageBytes += approxBytes
-            if (totalImageBytes > YearOsBackupBundle.MAX_TOTAL_VISION_IMAGE_BYTES + 4096) {
-                throw BackupSizeExceededException("Total embedded vision board images exceed 12 MB limit.")
-            }
-        }
+        // REG-02: strict decode + bounds + MIME + full pixel decode + total decoded limit in preview & restore
+        val decodedImages = BackupRecoveryCoordinator.validateEmbeddedImagesForBundle(bundle.embeddedVisionImages)
 
         var missingImages = 0
         val validVision = bundle.visionItems.filter { it.title.isNotBlank() }.map { item ->
@@ -725,7 +1180,7 @@ class YearOsRepository(
             item.copy(imageUri = safeUri, linkedGoalId = normalizedGoalId)
         }
 
-        return ValidatedBackupPlan(
+        val plan = ValidatedBackupPlan(
             formatVersion = bundle.formatVersion,
             exportedAtMillis = bundle.exportedAtMillis,
             preferences = bundle.preferences,
@@ -746,132 +1201,21 @@ class YearOsRepository(
             omittedOrphansCount = omittedOrphans,
             missingImagesCount = missingImages,
         )
+        return plan to decodedImages
     }
 
-    suspend fun restoreFromBackup(bundle: YearOsBackupBundle) {
-        val plan = validateBackupBundle(bundle)
-        val previousPrefs = prefsRepo.getPreferencesOnce()
-        val previousTimer = prefsRepo.focusTimerFlow.first()
-
-        val visionDir = File(appContext.filesDir, "vision")
-        val stagingDir = File(appContext.filesDir, "vision_staging_${UUID.randomUUID()}")
-        val backupDir = File(appContext.filesDir, "vision_prev_${UUID.randomUUID()}")
-        var stagedCommitted = false
-
-        try {
-            val remappedVisionItems = withContext(Dispatchers.IO) {
-                if (!stagingDir.mkdirs()) {
-                    throw BackupIoException("Unable to prepare temporary staging folder.")
-                }
-                val uriToFinalUri = mutableMapOf<String, String>()
-                var totalDecodedBytes = 0
-                plan.embeddedVisionImages.forEach { (origUri, encoded) ->
-                    val decoded = try {
-                        Base64.decode(encoded, Base64.DEFAULT)
-                    } catch (e: IllegalArgumentException) {
-                        throw BackupValidationException("Corrupted base64 vision image in backup.")
-                    }
-                    if (decoded.size > YearOsBackupBundle.MAX_SINGLE_VISION_IMAGE_BYTES) {
-                        throw BackupSizeExceededException("Embedded image exceeds single-image limit.")
-                    }
-                    totalDecodedBytes += decoded.size
-                    if (totalDecodedBytes > YearOsBackupBundle.MAX_TOTAL_VISION_IMAGE_BYTES) {
-                        throw BackupSizeExceededException("Total embedded images exceed 12 MB limit.")
-                    }
-                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    runCatching { BitmapFactory.decodeByteArray(decoded, 0, decoded.size, boundsOpts) }
-                    if (boundsOpts.outWidth > YearOsBackupBundle.MAX_IMAGE_DIMENSION_PX ||
-                        boundsOpts.outHeight > YearOsBackupBundle.MAX_IMAGE_DIMENSION_PX
-                    ) {
-                        throw BackupValidationException("Embedded image dimensions exceed safe maximum.")
-                    }
-                    val fileName = "vision_${UUID.randomUUID()}.jpg"
-                    val stagedFile = File(stagingDir, fileName)
-                    stagedFile.writeBytes(decoded)
-                    uriToFinalUri[origUri] = Uri.fromFile(File(visionDir, fileName)).toString()
-                }
-                // Preserve existing local files for legacy v1 backups without embedded image map
-                plan.visionItems.map { item ->
-                    val mapped = uriToFinalUri[item.imageUri]
-                    if (mapped != null) {
-                        item.copy(imageUri = mapped)
-                    } else {
-                        val existingFile = resolveInternalVisionFile(item.imageUri)
-                        if (existingFile != null && existingFile.exists()) {
-                            val copiedName = existingFile.name
-                            existingFile.copyTo(File(stagingDir, copiedName), overwrite = true)
-                            item.copy(imageUri = Uri.fromFile(File(visionDir, copiedName)).toString())
-                        } else {
-                            item
-                        }
-                    }
-                }
-            }
-
-            // Stage filesystem swap & commit Room + DataStore recoverably
-            withContext(Dispatchers.IO) {
-                if (visionDir.exists() && !visionDir.renameTo(backupDir)) {
-                    throw BackupIoException("Unable to stage existing Vision Board photos for rollback.")
-                }
-                if (!stagingDir.renameTo(visionDir)) {
-                    backupDir.renameTo(visionDir)
-                    throw BackupIoException("Unable to move restored Vision Board photos into storage.")
-                }
-            }
-            stagedCommitted = true
-
-            db.withTransaction {
-                clearDatabaseTables()
-                plan.goals.forEach { dao.insertGoal(it) }
-                plan.milestones.forEach { dao.insertMilestone(it) }
-                plan.habits.forEach { dao.insertHabit(it) }
-                plan.habitLogs.forEach { dao.insertHabitLog(it) }
-                plan.dailyTasks.forEach { dao.insertTask(it) }
-                plan.taskLogs.forEach { dao.insertTaskLog(it) }
-                plan.focusSessions.forEach { dao.insertFocusSession(it) }
-                plan.journalEntries.forEach { dao.insertJournalEntry(it) }
-                remappedVisionItems.forEach { dao.insertVisionItem(it) }
-                plan.lifeBalanceEntries.forEach { dao.insertLifeBalance(it) }
-                plan.futureCapsules.forEach { dao.insertCapsule(it) }
-                plan.quarterlyResets.forEach { dao.insertQuarterlyReset(it) }
-                plan.dayNotes.forEach { dao.upsertDayNote(it) }
-            }
-
-            try {
-                ReminderScheduler.cancelFocusCompletion(appContext)
-                prefsRepo.saveFocusTimerState(FocusTimerPersistedState())
-                prefsRepo.restoreSnapshot(plan.preferences)
-            } catch (e: Throwable) {
-                runCatching {
-                    prefsRepo.restoreSnapshot(previousPrefs)
-                    prefsRepo.saveFocusTimerState(previousTimer)
-                }
-                throw e
-            }
-
-            withContext(Dispatchers.IO) {
-                if (backupDir.exists()) backupDir.deleteRecursively()
-            }
-        } catch (t: Throwable) {
-            if (stagedCommitted) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (visionDir.exists()) visionDir.deleteRecursively()
-                        if (backupDir.exists()) backupDir.renameTo(visionDir)
-                    }
-                }
-            }
-            throw t
-        } finally {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    if (stagingDir.exists()) stagingDir.deleteRecursively()
-                }
-            }
-        }
+    suspend fun restoreFromBackup(bundle: YearOsBackupBundle) = withMutationLock {
+        val (plan, decodedImages) = validateBackupBundleInternal(bundle)
+        recoveryCoordinator.executeAtomicRestoreLocked(
+            plan = plan,
+            decodedImages = decodedImages,
+            resolveInternalVisionFile = ::resolveInternalVisionFile,
+            exportSnapshotLocked = { exportBackupBundleLocked(recordTimestamp = false) },
+            clearTables = ::clearDatabaseTables,
+        )
     }
 
-    suspend fun deleteAllLocalData() {
+    suspend fun deleteAllLocalData() = withMutationLock {
         db.withTransaction {
             clearDatabaseTables()
         }
@@ -893,5 +1237,9 @@ class YearOsRepository(
         dao.clearCapsules()
         dao.clearQuarterlyResets()
         dao.clearDayNotes()
+    }
+
+    companion object {
+        private val globalMutationMutex = Mutex()
     }
 }

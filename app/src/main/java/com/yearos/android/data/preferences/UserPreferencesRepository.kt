@@ -1,6 +1,7 @@
 package com.yearos.android.data.preferences
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -10,10 +11,14 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.yearos.android.ui.theme.ThemeMode
+import com.yearos.android.ui.viewmodel.QuarterlyResetDraft
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.util.UUID
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "yearos_preferences")
 
@@ -36,6 +41,7 @@ data class UserPreferencesSnapshot(
     val coachMarksCompleted: Boolean = false,
 )
 
+@Serializable
 data class FocusTimerPersistedState(
     val modeLabel: String = "Pomodoro",
     val totalSeconds: Int = 25 * 60,
@@ -51,6 +57,10 @@ data class JournalDraftState(
     val promptIndex: Int = 0,
     val content: String = "",
     val gratitude: String = "",
+    val submissionToken: String = "",
+    val pendingCreatedAtMillis: Long = 0L,
+    val generation: Long = 0L,
+    val draftEpoch: String = "",
 )
 
 data class FutureCapsuleDraftState(
@@ -58,14 +68,51 @@ data class FutureCapsuleDraftState(
     val letterBody: String = "",
     val promise: String = "",
     val unlockDateIso: String = "",
+    val submissionToken: String = "",
+    val pendingCreatedAtMillis: Long = 0L,
+    val generation: Long = 0L,
+    val draftEpoch: String = "",
+)
+
+data class OnboardingCheckpointState(
+    val pendingToken: String = "",
+    val seedGoalId: Long = 0L,
+    val seedHabitId: Long = 0L,
+    val onboardingCompleted: Boolean = false,
 )
 
 class UserPreferencesRepository(private val context: Context) {
+
+    private val draftJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    @VisibleForTesting
+    internal var onBeforeRestorePreferencesWrite: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onBeforeClearJournalDraft: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onBeforeClearCapsuleDraft: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onBeforeClearResetDraft: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onBeforeClearPlannerNoteDraft: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onBeforeSaveOnboardingCompleted: (suspend () -> Unit)? = null
 
     private object Keys {
         val USER_NAME = stringPreferencesKey("user_name")
         val PRIORITIES_CSV = stringPreferencesKey("priorities_csv")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val ONBOARDING_PENDING_TOKEN = stringPreferencesKey("onboarding_pending_token")
+        val ONBOARDING_SEED_GOAL_ID = longPreferencesKey("onboarding_seed_goal_id")
+        val ONBOARDING_SEED_HABIT_ID = longPreferencesKey("onboarding_seed_habit_id")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val MORNING_BRIEF_ENABLED = booleanPreferencesKey("morning_brief_enabled")
         val MORNING_BRIEF_TIME = stringPreferencesKey("morning_brief_time")
@@ -94,14 +141,34 @@ class UserPreferencesRepository(private val context: Context) {
         val JOURNAL_DRAFT_PROMPT_IDX = intPreferencesKey("journal_draft_prompt_idx")
         val JOURNAL_DRAFT_CONTENT = stringPreferencesKey("journal_draft_content")
         val JOURNAL_DRAFT_GRATITUDE = stringPreferencesKey("journal_draft_gratitude")
+        val JOURNAL_DRAFT_SUBMISSION_TOKEN = stringPreferencesKey("journal_draft_submission_token")
+        val JOURNAL_DRAFT_PENDING_TS = longPreferencesKey("journal_draft_pending_ts")
+        val JOURNAL_DRAFT_GEN = longPreferencesKey("journal_draft_gen")
+        val JOURNAL_DRAFT_EPOCH = stringPreferencesKey("journal_draft_epoch")
+        val JOURNAL_DRAFT_COMMITTED_GEN = longPreferencesKey("journal_draft_committed_gen")
+        val JOURNAL_DRAFT_COMMITTED_EPOCH = stringPreferencesKey("journal_draft_committed_epoch")
 
         val CAPSULE_DRAFT_TITLE = stringPreferencesKey("capsule_draft_title")
         val CAPSULE_DRAFT_BODY = stringPreferencesKey("capsule_draft_body")
         val CAPSULE_DRAFT_PROMISE = stringPreferencesKey("capsule_draft_promise")
         val CAPSULE_DRAFT_UNLOCK_DATE = stringPreferencesKey("capsule_draft_unlock_date")
+        val CAPSULE_DRAFT_SUBMISSION_TOKEN = stringPreferencesKey("capsule_draft_submission_token")
+        val CAPSULE_DRAFT_PENDING_TS = longPreferencesKey("capsule_draft_pending_ts")
+        val CAPSULE_DRAFT_GEN = longPreferencesKey("capsule_draft_gen")
+        val CAPSULE_DRAFT_EPOCH = stringPreferencesKey("capsule_draft_epoch")
+        val CAPSULE_DRAFT_COMMITTED_GEN = longPreferencesKey("capsule_draft_committed_gen")
+        val CAPSULE_DRAFT_COMMITTED_EPOCH = stringPreferencesKey("capsule_draft_committed_epoch")
 
         val RESET_DRAFTS_JSON = stringPreferencesKey("reset_drafts_json")
+        val RESET_DRAFT_GEN_JSON = stringPreferencesKey("reset_draft_gen_json")
+        val RESET_DRAFT_EPOCH_JSON = stringPreferencesKey("reset_draft_epoch_json")
+        val RESET_DRAFT_COMMITTED_GEN_JSON = stringPreferencesKey("reset_draft_committed_gen_json")
+        val RESET_DRAFT_COMMITTED_EPOCH_JSON = stringPreferencesKey("reset_draft_committed_epoch_json")
         val PLANNER_NOTES_JSON = stringPreferencesKey("planner_notes_json")
+        val PLANNER_NOTE_GEN_JSON = stringPreferencesKey("planner_note_gen_json")
+        val PLANNER_NOTE_EPOCH_JSON = stringPreferencesKey("planner_note_epoch_json")
+        val PLANNER_NOTE_COMMITTED_GEN_JSON = stringPreferencesKey("planner_note_committed_gen_json")
+        val PLANNER_NOTE_COMMITTED_EPOCH_JSON = stringPreferencesKey("planner_note_committed_epoch_json")
     }
 
     val preferencesFlow: Flow<UserPreferencesSnapshot> = context.dataStore.data.map { prefs ->
@@ -142,6 +209,10 @@ class UserPreferencesRepository(private val context: Context) {
             promptIndex = prefs[Keys.JOURNAL_DRAFT_PROMPT_IDX] ?: 0,
             content = prefs[Keys.JOURNAL_DRAFT_CONTENT].orEmpty(),
             gratitude = prefs[Keys.JOURNAL_DRAFT_GRATITUDE].orEmpty(),
+            submissionToken = prefs[Keys.JOURNAL_DRAFT_SUBMISSION_TOKEN].orEmpty(),
+            pendingCreatedAtMillis = prefs[Keys.JOURNAL_DRAFT_PENDING_TS] ?: 0L,
+            generation = prefs[Keys.JOURNAL_DRAFT_GEN] ?: 0L,
+            draftEpoch = prefs[Keys.JOURNAL_DRAFT_EPOCH].orEmpty(),
         )
     }
 
@@ -151,6 +222,10 @@ class UserPreferencesRepository(private val context: Context) {
             letterBody = prefs[Keys.CAPSULE_DRAFT_BODY].orEmpty(),
             promise = prefs[Keys.CAPSULE_DRAFT_PROMISE].orEmpty(),
             unlockDateIso = prefs[Keys.CAPSULE_DRAFT_UNLOCK_DATE].orEmpty(),
+            submissionToken = prefs[Keys.CAPSULE_DRAFT_SUBMISSION_TOKEN].orEmpty(),
+            pendingCreatedAtMillis = prefs[Keys.CAPSULE_DRAFT_PENDING_TS] ?: 0L,
+            generation = prefs[Keys.CAPSULE_DRAFT_GEN] ?: 0L,
+            draftEpoch = prefs[Keys.CAPSULE_DRAFT_EPOCH].orEmpty(),
         )
     }
 
@@ -163,6 +238,65 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun getPreferencesOnce(): UserPreferencesSnapshot = preferencesFlow.first()
+
+    suspend fun getOnboardingCheckpoint(): OnboardingCheckpointState {
+        val prefs = context.dataStore.data.first()
+        return OnboardingCheckpointState(
+            pendingToken = prefs[Keys.ONBOARDING_PENDING_TOKEN].orEmpty(),
+            seedGoalId = prefs[Keys.ONBOARDING_SEED_GOAL_ID] ?: 0L,
+            seedHabitId = prefs[Keys.ONBOARDING_SEED_HABIT_ID] ?: 0L,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+        )
+    }
+
+    suspend fun saveOnboardingProfilePending(
+        setupToken: String,
+        userName: String,
+        priorities: List<String>,
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.USER_NAME] = userName.trim()
+            prefs[Keys.PRIORITIES_CSV] = priorities.joinToString(",")
+            val prevToken = prefs[Keys.ONBOARDING_PENDING_TOKEN].orEmpty()
+            if (prevToken != setupToken) {
+                prefs[Keys.ONBOARDING_PENDING_TOKEN] = setupToken
+                prefs[Keys.ONBOARDING_SEED_GOAL_ID] = 0L
+                prefs[Keys.ONBOARDING_SEED_HABIT_ID] = 0L
+            }
+            prefs[Keys.ONBOARDING_COMPLETED] = false
+        }
+    }
+
+    suspend fun recordOnboardingSeedIds(
+        setupToken: String,
+        goalId: Long?,
+        habitId: Long?,
+    ) {
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.ONBOARDING_PENDING_TOKEN].orEmpty() == setupToken) {
+                if (goalId != null) prefs[Keys.ONBOARDING_SEED_GOAL_ID] = goalId
+                if (habitId != null) prefs[Keys.ONBOARDING_SEED_HABIT_ID] = habitId
+            }
+        }
+    }
+
+    suspend fun completeOnboardingAtomically(
+        setupToken: String,
+        userName: String,
+        priorities: List<String>,
+        goalId: Long?,
+        habitId: Long?,
+    ) {
+        onBeforeSaveOnboardingCompleted?.invoke()
+        context.dataStore.edit { prefs ->
+            prefs[Keys.USER_NAME] = userName.trim()
+            prefs[Keys.PRIORITIES_CSV] = priorities.joinToString(",")
+            prefs[Keys.ONBOARDING_COMPLETED] = true
+            prefs[Keys.ONBOARDING_PENDING_TOKEN] = setupToken
+            if (goalId != null) prefs[Keys.ONBOARDING_SEED_GOAL_ID] = goalId
+            if (habitId != null) prefs[Keys.ONBOARDING_SEED_HABIT_ID] = habitId
+        }
+    }
 
     suspend fun saveOnboarding(userName: String, priorities: List<String>) {
         context.dataStore.edit { prefs ->
@@ -235,43 +369,329 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun saveJournalDraft(draft: JournalDraftState) {
         context.dataStore.edit { prefs ->
+            val committedGen = prefs[Keys.JOURNAL_DRAFT_COMMITTED_GEN] ?: 0L
+            val committedEpoch = prefs[Keys.JOURNAL_DRAFT_COMMITTED_EPOCH].orEmpty()
+            val storedGen = prefs[Keys.JOURNAL_DRAFT_GEN] ?: 0L
+            val storedEpoch = prefs[Keys.JOURNAL_DRAFT_EPOCH].orEmpty()
+            val incomingEpoch = draft.draftEpoch
+            val sameCommittedEpoch = incomingEpoch == committedEpoch
+            val sameStoredEpoch = incomingEpoch == storedEpoch
+            if (draft.generation > 0L && sameCommittedEpoch && draft.generation <= committedGen) {
+                return@edit
+            }
+            if (draft.generation > 0L && sameStoredEpoch && draft.generation < storedGen) {
+                return@edit
+            }
+            val nextGen = if (draft.generation > 0L) draft.generation else (storedGen + 1L)
+            val existingToken = prefs[Keys.JOURNAL_DRAFT_SUBMISSION_TOKEN].orEmpty()
+            val resolvedToken = when {
+                draft.submissionToken.isNotBlank() -> draft.submissionToken
+                existingToken.isNotBlank() -> existingToken
+                else -> UUID.randomUUID().toString()
+            }
+            val existingTs = prefs[Keys.JOURNAL_DRAFT_PENDING_TS] ?: 0L
+            val resolvedTs = when {
+                draft.pendingCreatedAtMillis > 0L -> draft.pendingCreatedAtMillis
+                existingTs > 0L -> existingTs
+                else -> System.currentTimeMillis()
+            }
             prefs[Keys.JOURNAL_DRAFT_MOOD] = draft.mood
             prefs[Keys.JOURNAL_DRAFT_PROMPT_IDX] = draft.promptIndex
             prefs[Keys.JOURNAL_DRAFT_CONTENT] = draft.content
             prefs[Keys.JOURNAL_DRAFT_GRATITUDE] = draft.gratitude
+            prefs[Keys.JOURNAL_DRAFT_SUBMISSION_TOKEN] = resolvedToken
+            prefs[Keys.JOURNAL_DRAFT_PENDING_TS] = resolvedTs
+            prefs[Keys.JOURNAL_DRAFT_GEN] = nextGen
+            prefs[Keys.JOURNAL_DRAFT_EPOCH] = incomingEpoch
         }
     }
 
-    suspend fun clearJournalDraft() {
+    suspend fun ensureJournalPendingIdentity(): Pair<String, Long> {
+        var resolvedToken = ""
+        var resolvedTs = 0L
         context.dataStore.edit { prefs ->
-            prefs.remove(Keys.JOURNAL_DRAFT_MOOD)
-            prefs.remove(Keys.JOURNAL_DRAFT_PROMPT_IDX)
-            prefs.remove(Keys.JOURNAL_DRAFT_CONTENT)
-            prefs.remove(Keys.JOURNAL_DRAFT_GRATITUDE)
+            resolvedToken = prefs[Keys.JOURNAL_DRAFT_SUBMISSION_TOKEN].orEmpty()
+                .ifBlank { UUID.randomUUID().toString() }
+            resolvedTs = (prefs[Keys.JOURNAL_DRAFT_PENDING_TS] ?: 0L)
+                .let { if (it > 0L) it else System.currentTimeMillis() }
+            prefs[Keys.JOURNAL_DRAFT_SUBMISSION_TOKEN] = resolvedToken
+            prefs[Keys.JOURNAL_DRAFT_PENDING_TS] = resolvedTs
+        }
+        return resolvedToken to resolvedTs
+    }
+
+    suspend fun clearJournalDraft(
+        committedUpToGeneration: Long = Long.MAX_VALUE,
+        draftEpoch: String = "",
+    ) {
+        onBeforeClearJournalDraft?.invoke()
+        context.dataStore.edit { prefs ->
+            val currentGen = prefs[Keys.JOURNAL_DRAFT_GEN] ?: 0L
+            val storedEpoch = prefs[Keys.JOURNAL_DRAFT_EPOCH].orEmpty()
+            val effectiveEpoch = draftEpoch.ifBlank { storedEpoch }
+            val prevCommittedGen = prefs[Keys.JOURNAL_DRAFT_COMMITTED_GEN] ?: 0L
+            val prevCommittedEpoch = prefs[Keys.JOURNAL_DRAFT_COMMITTED_EPOCH].orEmpty()
+            val effectiveCommit = if (committedUpToGeneration == Long.MAX_VALUE) {
+                currentGen
+            } else {
+                committedUpToGeneration
+            }
+            val nextCommitted = if (prevCommittedEpoch == effectiveEpoch) {
+                maxOf(prevCommittedGen, effectiveCommit)
+            } else {
+                effectiveCommit
+            }
+            prefs[Keys.JOURNAL_DRAFT_COMMITTED_GEN] = nextCommitted
+            prefs[Keys.JOURNAL_DRAFT_COMMITTED_EPOCH] = effectiveEpoch
+
+            val epochMatches = storedEpoch.isBlank() || effectiveEpoch.isBlank() || storedEpoch == effectiveEpoch
+            if (epochMatches && currentGen <= effectiveCommit) {
+                prefs[Keys.JOURNAL_DRAFT_GEN] = nextCommitted
+                prefs[Keys.JOURNAL_DRAFT_EPOCH] = effectiveEpoch
+                prefs.remove(Keys.JOURNAL_DRAFT_MOOD)
+                prefs.remove(Keys.JOURNAL_DRAFT_PROMPT_IDX)
+                prefs.remove(Keys.JOURNAL_DRAFT_CONTENT)
+                prefs.remove(Keys.JOURNAL_DRAFT_GRATITUDE)
+                prefs.remove(Keys.JOURNAL_DRAFT_SUBMISSION_TOKEN)
+                prefs.remove(Keys.JOURNAL_DRAFT_PENDING_TS)
+            }
         }
     }
 
     suspend fun saveCapsuleDraft(draft: FutureCapsuleDraftState) {
         context.dataStore.edit { prefs ->
+            val committedGen = prefs[Keys.CAPSULE_DRAFT_COMMITTED_GEN] ?: 0L
+            val committedEpoch = prefs[Keys.CAPSULE_DRAFT_COMMITTED_EPOCH].orEmpty()
+            val storedGen = prefs[Keys.CAPSULE_DRAFT_GEN] ?: 0L
+            val storedEpoch = prefs[Keys.CAPSULE_DRAFT_EPOCH].orEmpty()
+            val incomingEpoch = draft.draftEpoch
+            val sameCommittedEpoch = incomingEpoch == committedEpoch
+            val sameStoredEpoch = incomingEpoch == storedEpoch
+            if (draft.generation > 0L && sameCommittedEpoch && draft.generation <= committedGen) {
+                return@edit
+            }
+            if (draft.generation > 0L && sameStoredEpoch && draft.generation < storedGen) {
+                return@edit
+            }
+            val nextGen = if (draft.generation > 0L) draft.generation else (storedGen + 1L)
+            val existingToken = prefs[Keys.CAPSULE_DRAFT_SUBMISSION_TOKEN].orEmpty()
+            val resolvedToken = when {
+                draft.submissionToken.isNotBlank() -> draft.submissionToken
+                existingToken.isNotBlank() -> existingToken
+                else -> UUID.randomUUID().toString()
+            }
+            val existingTs = prefs[Keys.CAPSULE_DRAFT_PENDING_TS] ?: 0L
+            val resolvedTs = when {
+                draft.pendingCreatedAtMillis > 0L -> draft.pendingCreatedAtMillis
+                existingTs > 0L -> existingTs
+                else -> System.currentTimeMillis()
+            }
             prefs[Keys.CAPSULE_DRAFT_TITLE] = draft.title
             prefs[Keys.CAPSULE_DRAFT_BODY] = draft.letterBody
             prefs[Keys.CAPSULE_DRAFT_PROMISE] = draft.promise
             prefs[Keys.CAPSULE_DRAFT_UNLOCK_DATE] = draft.unlockDateIso
+            prefs[Keys.CAPSULE_DRAFT_SUBMISSION_TOKEN] = resolvedToken
+            prefs[Keys.CAPSULE_DRAFT_PENDING_TS] = resolvedTs
+            prefs[Keys.CAPSULE_DRAFT_GEN] = nextGen
+            prefs[Keys.CAPSULE_DRAFT_EPOCH] = incomingEpoch
         }
     }
 
-    suspend fun clearCapsuleDraft() {
+    suspend fun ensureCapsulePendingIdentity(): Pair<String, Long> {
+        var resolvedToken = ""
+        var resolvedTs = 0L
         context.dataStore.edit { prefs ->
-            prefs.remove(Keys.CAPSULE_DRAFT_TITLE)
-            prefs.remove(Keys.CAPSULE_DRAFT_BODY)
-            prefs.remove(Keys.CAPSULE_DRAFT_PROMISE)
-            prefs.remove(Keys.CAPSULE_DRAFT_UNLOCK_DATE)
+            resolvedToken = prefs[Keys.CAPSULE_DRAFT_SUBMISSION_TOKEN].orEmpty()
+                .ifBlank { UUID.randomUUID().toString() }
+            resolvedTs = (prefs[Keys.CAPSULE_DRAFT_PENDING_TS] ?: 0L)
+                .let { if (it > 0L) it else System.currentTimeMillis() }
+            prefs[Keys.CAPSULE_DRAFT_SUBMISSION_TOKEN] = resolvedToken
+            prefs[Keys.CAPSULE_DRAFT_PENDING_TS] = resolvedTs
+        }
+        return resolvedToken to resolvedTs
+    }
+
+    suspend fun clearCapsuleDraft(
+        committedUpToGeneration: Long = Long.MAX_VALUE,
+        draftEpoch: String = "",
+    ) {
+        onBeforeClearCapsuleDraft?.invoke()
+        context.dataStore.edit { prefs ->
+            val currentGen = prefs[Keys.CAPSULE_DRAFT_GEN] ?: 0L
+            val storedEpoch = prefs[Keys.CAPSULE_DRAFT_EPOCH].orEmpty()
+            val effectiveEpoch = draftEpoch.ifBlank { storedEpoch }
+            val prevCommittedGen = prefs[Keys.CAPSULE_DRAFT_COMMITTED_GEN] ?: 0L
+            val prevCommittedEpoch = prefs[Keys.CAPSULE_DRAFT_COMMITTED_EPOCH].orEmpty()
+            val effectiveCommit = if (committedUpToGeneration == Long.MAX_VALUE) {
+                currentGen
+            } else {
+                committedUpToGeneration
+            }
+            val nextCommitted = if (prevCommittedEpoch == effectiveEpoch) {
+                maxOf(prevCommittedGen, effectiveCommit)
+            } else {
+                effectiveCommit
+            }
+            prefs[Keys.CAPSULE_DRAFT_COMMITTED_GEN] = nextCommitted
+            prefs[Keys.CAPSULE_DRAFT_COMMITTED_EPOCH] = effectiveEpoch
+
+            val epochMatches = storedEpoch.isBlank() || effectiveEpoch.isBlank() || storedEpoch == effectiveEpoch
+            if (epochMatches && currentGen <= effectiveCommit) {
+                prefs[Keys.CAPSULE_DRAFT_GEN] = nextCommitted
+                prefs[Keys.CAPSULE_DRAFT_EPOCH] = effectiveEpoch
+                prefs.remove(Keys.CAPSULE_DRAFT_TITLE)
+                prefs.remove(Keys.CAPSULE_DRAFT_BODY)
+                prefs.remove(Keys.CAPSULE_DRAFT_PROMISE)
+                prefs.remove(Keys.CAPSULE_DRAFT_UNLOCK_DATE)
+                prefs.remove(Keys.CAPSULE_DRAFT_SUBMISSION_TOKEN)
+                prefs.remove(Keys.CAPSULE_DRAFT_PENDING_TS)
+            }
+        }
+    }
+
+    suspend fun saveResetDraftForQuarter(
+        quarterKey: String,
+        draft: QuarterlyResetDraft,
+        generation: Long = 0L,
+        draftEpoch: String = "",
+    ) {
+        context.dataStore.edit { prefs ->
+            val committedGens = decodeGenMap(prefs[Keys.RESET_DRAFT_COMMITTED_GEN_JSON].orEmpty())
+            val committedEpochs = decodeEpochMap(prefs[Keys.RESET_DRAFT_COMMITTED_EPOCH_JSON].orEmpty())
+            val storedGens = decodeGenMap(prefs[Keys.RESET_DRAFT_GEN_JSON].orEmpty()).toMutableMap()
+            val storedEpochs = decodeEpochMap(prefs[Keys.RESET_DRAFT_EPOCH_JSON].orEmpty()).toMutableMap()
+            val committedGen = committedGens[quarterKey] ?: 0L
+            val committedEpoch = committedEpochs[quarterKey].orEmpty()
+            val storedGen = storedGens[quarterKey] ?: 0L
+            val storedEpoch = storedEpochs[quarterKey].orEmpty()
+            if (generation > 0L && draftEpoch == committedEpoch && generation <= committedGen) {
+                return@edit
+            }
+            if (generation > 0L && draftEpoch == storedEpoch && generation < storedGen) {
+                return@edit
+            }
+            val nextGen = if (generation > 0L) generation else (storedGen + 1L)
+            storedGens[quarterKey] = nextGen
+            storedEpochs[quarterKey] = draftEpoch
+            prefs[Keys.RESET_DRAFT_GEN_JSON] = draftJson.encodeToString(storedGens)
+            prefs[Keys.RESET_DRAFT_EPOCH_JSON] = draftJson.encodeToString(storedEpochs)
+            val existingMap = decodeResetDraftsMap(prefs[Keys.RESET_DRAFTS_JSON].orEmpty()).toMutableMap()
+            existingMap[quarterKey] = draft
+            prefs[Keys.RESET_DRAFTS_JSON] = draftJson.encodeToString(existingMap)
+        }
+    }
+
+    suspend fun clearResetDraftForQuarter(
+        quarterKey: String,
+        committedGeneration: Long = Long.MAX_VALUE,
+        draftEpoch: String = "",
+    ) {
+        onBeforeClearResetDraft?.invoke()
+        context.dataStore.edit { prefs ->
+            val storedGens = decodeGenMap(prefs[Keys.RESET_DRAFT_GEN_JSON].orEmpty()).toMutableMap()
+            val storedEpochs = decodeEpochMap(prefs[Keys.RESET_DRAFT_EPOCH_JSON].orEmpty()).toMutableMap()
+            val currentGen = storedGens[quarterKey] ?: 0L
+            val storedEpoch = storedEpochs[quarterKey].orEmpty()
+            val effectiveEpoch = draftEpoch.ifBlank { storedEpoch }
+            val committedGens = decodeGenMap(prefs[Keys.RESET_DRAFT_COMMITTED_GEN_JSON].orEmpty()).toMutableMap()
+            val committedEpochs = decodeEpochMap(prefs[Keys.RESET_DRAFT_COMMITTED_EPOCH_JSON].orEmpty()).toMutableMap()
+            val prevGen = committedGens[quarterKey] ?: 0L
+            val prevEpoch = committedEpochs[quarterKey].orEmpty()
+            val effectiveCommit = if (committedGeneration == Long.MAX_VALUE) currentGen else committedGeneration
+            val nextCommitted = if (prevEpoch == effectiveEpoch) maxOf(prevGen, effectiveCommit) else effectiveCommit
+            committedGens[quarterKey] = nextCommitted
+            committedEpochs[quarterKey] = effectiveEpoch
+            prefs[Keys.RESET_DRAFT_COMMITTED_GEN_JSON] = draftJson.encodeToString(committedGens)
+            prefs[Keys.RESET_DRAFT_COMMITTED_EPOCH_JSON] = draftJson.encodeToString(committedEpochs)
+
+            val epochMatches = storedEpoch.isBlank() || effectiveEpoch.isBlank() || storedEpoch == effectiveEpoch
+            if (epochMatches && currentGen <= effectiveCommit) {
+                storedGens[quarterKey] = nextCommitted
+                storedEpochs[quarterKey] = effectiveEpoch
+                prefs[Keys.RESET_DRAFT_GEN_JSON] = draftJson.encodeToString(storedGens)
+                prefs[Keys.RESET_DRAFT_EPOCH_JSON] = draftJson.encodeToString(storedEpochs)
+                val existingMap = decodeResetDraftsMap(prefs[Keys.RESET_DRAFTS_JSON].orEmpty()).toMutableMap()
+                existingMap.remove(quarterKey)
+                prefs[Keys.RESET_DRAFTS_JSON] = draftJson.encodeToString(existingMap)
+            }
         }
     }
 
     suspend fun saveResetDraftsJson(jsonString: String) {
         context.dataStore.edit { prefs ->
             prefs[Keys.RESET_DRAFTS_JSON] = jsonString
+        }
+    }
+
+    suspend fun savePlannerNoteDraftForDate(
+        dateIso: String,
+        note: String,
+        generation: Long = 0L,
+        draftEpoch: String = "",
+    ) {
+        context.dataStore.edit { prefs ->
+            val committedGens = decodeGenMap(prefs[Keys.PLANNER_NOTE_COMMITTED_GEN_JSON].orEmpty())
+            val committedEpochs = decodeEpochMap(prefs[Keys.PLANNER_NOTE_COMMITTED_EPOCH_JSON].orEmpty())
+            val storedGens = decodeGenMap(prefs[Keys.PLANNER_NOTE_GEN_JSON].orEmpty()).toMutableMap()
+            val storedEpochs = decodeEpochMap(prefs[Keys.PLANNER_NOTE_EPOCH_JSON].orEmpty()).toMutableMap()
+            val committedGen = committedGens[dateIso] ?: 0L
+            val committedEpoch = committedEpochs[dateIso].orEmpty()
+            val storedGen = storedGens[dateIso] ?: 0L
+            val storedEpoch = storedEpochs[dateIso].orEmpty()
+            if (generation > 0L && draftEpoch == committedEpoch && generation <= committedGen) {
+                return@edit
+            }
+            if (generation > 0L && draftEpoch == storedEpoch && generation < storedGen) {
+                return@edit
+            }
+            val nextGen = if (generation > 0L) generation else (storedGen + 1L)
+            storedGens[dateIso] = nextGen
+            storedEpochs[dateIso] = draftEpoch
+            prefs[Keys.PLANNER_NOTE_GEN_JSON] = draftJson.encodeToString(storedGens)
+            prefs[Keys.PLANNER_NOTE_EPOCH_JSON] = draftJson.encodeToString(storedEpochs)
+            val existingMap = decodePlannerNotesMap(prefs[Keys.PLANNER_NOTES_JSON].orEmpty()).toMutableMap()
+            if (note.isEmpty()) {
+                existingMap.remove(dateIso)
+            } else {
+                existingMap[dateIso] = note
+            }
+            prefs[Keys.PLANNER_NOTES_JSON] = draftJson.encodeToString(existingMap)
+        }
+    }
+
+    suspend fun clearPlannerNoteDraftForDate(
+        dateIso: String,
+        committedGeneration: Long = Long.MAX_VALUE,
+        draftEpoch: String = "",
+    ) {
+        onBeforeClearPlannerNoteDraft?.invoke()
+        context.dataStore.edit { prefs ->
+            val storedGens = decodeGenMap(prefs[Keys.PLANNER_NOTE_GEN_JSON].orEmpty()).toMutableMap()
+            val storedEpochs = decodeEpochMap(prefs[Keys.PLANNER_NOTE_EPOCH_JSON].orEmpty()).toMutableMap()
+            val currentGen = storedGens[dateIso] ?: 0L
+            val storedEpoch = storedEpochs[dateIso].orEmpty()
+            val effectiveEpoch = draftEpoch.ifBlank { storedEpoch }
+            val committedGens = decodeGenMap(prefs[Keys.PLANNER_NOTE_COMMITTED_GEN_JSON].orEmpty()).toMutableMap()
+            val committedEpochs = decodeEpochMap(prefs[Keys.PLANNER_NOTE_COMMITTED_EPOCH_JSON].orEmpty()).toMutableMap()
+            val prevGen = committedGens[dateIso] ?: 0L
+            val prevEpoch = committedEpochs[dateIso].orEmpty()
+            val effectiveCommit = if (committedGeneration == Long.MAX_VALUE) currentGen else committedGeneration
+            val nextCommitted = if (prevEpoch == effectiveEpoch) maxOf(prevGen, effectiveCommit) else effectiveCommit
+            committedGens[dateIso] = nextCommitted
+            committedEpochs[dateIso] = effectiveEpoch
+            prefs[Keys.PLANNER_NOTE_COMMITTED_GEN_JSON] = draftJson.encodeToString(committedGens)
+            prefs[Keys.PLANNER_NOTE_COMMITTED_EPOCH_JSON] = draftJson.encodeToString(committedEpochs)
+
+            val epochMatches = storedEpoch.isBlank() || effectiveEpoch.isBlank() || storedEpoch == effectiveEpoch
+            if (epochMatches && currentGen <= effectiveCommit) {
+                storedGens[dateIso] = nextCommitted
+                storedEpochs[dateIso] = effectiveEpoch
+                prefs[Keys.PLANNER_NOTE_GEN_JSON] = draftJson.encodeToString(storedGens)
+                prefs[Keys.PLANNER_NOTE_EPOCH_JSON] = draftJson.encodeToString(storedEpochs)
+                val existingMap = decodePlannerNotesMap(prefs[Keys.PLANNER_NOTES_JSON].orEmpty()).toMutableMap()
+                existingMap.remove(dateIso)
+                prefs[Keys.PLANNER_NOTES_JSON] = draftJson.encodeToString(existingMap)
+            }
         }
     }
 
@@ -318,26 +738,77 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun restoreSnapshot(snapshot: UserPreferencesSnapshot) {
+        restoreSnapshotAndTimer(snapshot, null)
+    }
+
+    suspend fun restoreSnapshotAndTimer(
+        snapshot: UserPreferencesSnapshot,
+        timerState: FocusTimerPersistedState?,
+    ) {
+        onBeforeRestorePreferencesWrite?.invoke()
         context.dataStore.edit { prefs ->
-            prefs[Keys.USER_NAME] = snapshot.userName
-            prefs[Keys.PRIORITIES_CSV] = snapshot.selectedPrioritiesCsv
-            prefs[Keys.ONBOARDING_COMPLETED] = snapshot.onboardingCompleted
-            prefs[Keys.THEME_MODE] = snapshot.themeMode
-            prefs[Keys.MORNING_BRIEF_ENABLED] = snapshot.morningBriefEnabled
-            prefs[Keys.MORNING_BRIEF_TIME] = snapshot.morningBriefTime
-            prefs[Keys.HABIT_REMINDERS_ENABLED] = snapshot.habitRemindersEnabled
-            prefs[Keys.EVENING_REFLECTION_ENABLED] = snapshot.eveningReflectionEnabled
-            prefs[Keys.EVENING_REFLECTION_TIME] = snapshot.eveningReflectionTime
-            prefs[Keys.SILENCE_DURING_FOCUS] = snapshot.silenceDuringFocus
-            prefs[Keys.BIOMETRIC_JOURNAL_LOCK] = snapshot.biometricJournalLock
-            prefs[Keys.LAST_BACKUP_AT_MILLIS] = snapshot.lastBackupAtMillis
-            prefs[Keys.COMEBACK_SOFT_RAMP_UNTIL_ISO] = snapshot.comebackSoftRampUntilIso
-            prefs[Keys.NOTIFICATION_PROMPT_SHOWN] = snapshot.notificationPromptShown
-            prefs[Keys.COACH_MARKS_COMPLETED] = snapshot.coachMarksCompleted
+            applySnapshot(prefs, snapshot)
+            if (timerState != null) {
+                prefs[Keys.TIMER_MODE] = timerState.modeLabel
+                prefs[Keys.TIMER_TOTAL_SEC] = timerState.totalSeconds
+                prefs[Keys.TIMER_REMAINING_SEC] = timerState.remainingSeconds
+                prefs[Keys.TIMER_RUNNING] = timerState.isRunning
+                prefs[Keys.TIMER_TARGET_END_MS] = timerState.targetEndEpochMillis
+                prefs[Keys.TIMER_TASK_TITLE] = timerState.activeTaskTitle
+                prefs[Keys.TIMER_SESSION_ID] = timerState.sessionId
+            }
         }
+    }
+
+    private fun applySnapshot(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        snapshot: UserPreferencesSnapshot,
+    ) {
+        prefs[Keys.USER_NAME] = snapshot.userName
+        prefs[Keys.PRIORITIES_CSV] = snapshot.selectedPrioritiesCsv
+        prefs[Keys.ONBOARDING_COMPLETED] = snapshot.onboardingCompleted
+        prefs.remove(Keys.ONBOARDING_PENDING_TOKEN)
+        prefs.remove(Keys.ONBOARDING_SEED_GOAL_ID)
+        prefs.remove(Keys.ONBOARDING_SEED_HABIT_ID)
+        prefs[Keys.THEME_MODE] = snapshot.themeMode
+        prefs[Keys.MORNING_BRIEF_ENABLED] = snapshot.morningBriefEnabled
+        prefs[Keys.MORNING_BRIEF_TIME] = snapshot.morningBriefTime
+        prefs[Keys.HABIT_REMINDERS_ENABLED] = snapshot.habitRemindersEnabled
+        prefs[Keys.EVENING_REFLECTION_ENABLED] = snapshot.eveningReflectionEnabled
+        prefs[Keys.EVENING_REFLECTION_TIME] = snapshot.eveningReflectionTime
+        prefs[Keys.SILENCE_DURING_FOCUS] = snapshot.silenceDuringFocus
+        prefs[Keys.BIOMETRIC_JOURNAL_LOCK] = snapshot.biometricJournalLock
+        prefs[Keys.LAST_BACKUP_AT_MILLIS] = snapshot.lastBackupAtMillis
+        prefs[Keys.COMEBACK_SOFT_RAMP_UNTIL_ISO] = snapshot.comebackSoftRampUntilIso
+        prefs[Keys.NOTIFICATION_PROMPT_SHOWN] = snapshot.notificationPromptShown
+        prefs[Keys.COACH_MARKS_COMPLETED] = snapshot.coachMarksCompleted
     }
 
     suspend fun clearAll() {
         context.dataStore.edit { it.clear() }
+    }
+
+    private fun decodeResetDraftsMap(raw: String): Map<String, QuarterlyResetDraft> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { draftJson.decodeFromString<Map<String, QuarterlyResetDraft>>(raw) }
+            .getOrDefault(emptyMap())
+    }
+
+    private fun decodePlannerNotesMap(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { draftJson.decodeFromString<Map<String, String>>(raw) }
+            .getOrDefault(emptyMap())
+    }
+
+    private fun decodeGenMap(raw: String): Map<String, Long> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { draftJson.decodeFromString<Map<String, Long>>(raw) }
+            .getOrDefault(emptyMap())
+    }
+
+    private fun decodeEpochMap(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { draftJson.decodeFromString<Map<String, String>>(raw) }
+            .getOrDefault(emptyMap())
     }
 }
